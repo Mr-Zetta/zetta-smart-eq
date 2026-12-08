@@ -1,0 +1,404 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+using namespace zetta;
+
+static constexpr float kLearnSecondsNeeded = 8.0f;
+static constexpr double kLearnTimeoutMs = 45000.0;
+static constexpr int kHop = ZettaSmartEQAudioProcessor::fftSize / 4;
+
+static juce::String bandId (int i, const char* what) { return "b" + juce::String (i + 1) + what; }
+
+juce::AudioProcessorValueTreeState::ParameterLayout ZettaSmartEQAudioProcessor::createLayout()
+{
+    using namespace juce;
+    AudioProcessorValueTreeState::ParameterLayout layout;
+
+    StringArray types;
+    for (auto& p : getProfiles()) types.add (p.name);
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "type", 1 }, "Source Type", types, 0));
+
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "amount", 1 }, "Amount",
+                                                       NormalisableRange<float> (0.0f, 100.0f, 0.1f), 100.0f,
+                                                       AudioParameterFloatAttributes().withLabel ("%")));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "output", 1 }, "Output",
+                                                       NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f,
+                                                       AudioParameterFloatAttributes().withLabel ("dB")));
+
+    NormalisableRange<float> hpfRange (20.0f, 1000.0f, 0.1f); hpfRange.setSkewForCentre (120.0f);
+    NormalisableRange<float> lpfRange (1000.0f, 20000.0f, 1.0f); lpfRange.setSkewForCentre (6000.0f);
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { "hpfOn", 1 }, "HPF On", false));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "hpfFreq", 1 }, "HPF Freq", hpfRange, 30.0f,
+                                                       AudioParameterFloatAttributes().withLabel ("Hz")));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { "lpfOn", 1 }, "LPF On", false));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "lpfFreq", 1 }, "LPF Freq", lpfRange, 20000.0f,
+                                                       AudioParameterFloatAttributes().withLabel ("Hz")));
+
+    NormalisableRange<float> fRange (20.0f, 20000.0f, 0.1f); fRange.setSkewForCentre (1000.0f);
+    NormalisableRange<float> gRange (-18.0f, 18.0f, 0.01f);
+    NormalisableRange<float> qRange (0.3f, 8.0f, 0.01f); qRange.setSkewForCentre (1.0f);
+    const float defaultFreqs[kNumBands] = { 80, 250, 700, 2000, 5000, 11000 };
+
+    for (int i = 0; i < kNumBands; ++i)
+    {
+        const String n = "Band " + String (i + 1) + " ";
+        layout.add (std::make_unique<AudioParameterBool> (ParameterID { bandId (i, "On"), 1 }, n + "On", false));
+        layout.add (std::make_unique<AudioParameterFloat> (ParameterID { bandId (i, "Freq"), 1 }, n + "Freq", fRange, defaultFreqs[i],
+                                                           AudioParameterFloatAttributes().withLabel ("Hz")));
+        layout.add (std::make_unique<AudioParameterFloat> (ParameterID { bandId (i, "Gain"), 1 }, n + "Gain", gRange, 0.0f,
+                                                           AudioParameterFloatAttributes().withLabel ("dB")));
+        layout.add (std::make_unique<AudioParameterFloat> (ParameterID { bandId (i, "Q"), 1 }, n + "Q", qRange, 1.0f));
+    }
+    return layout;
+}
+
+ZettaSmartEQAudioProcessor::ZettaSmartEQAudioProcessor()
+    : AudioProcessor (BusesProperties()
+                          .withInput ("Input", juce::AudioChannelSet::stereo(), true)
+                          .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "ZettaSmartEQ", createLayout())
+{
+    fifoInBuf.resize ((size_t) fifoCapacity);
+    fifoOutBuf.resize ((size_t) fifoCapacity);
+    window.resize ((size_t) fftSize);
+    for (int i = 0; i < fftSize; ++i)
+        window[(size_t) i] = 0.5f - 0.5f * std::cos (2.0f * juce::MathConstants<float>::pi * (float) i / (float) fftSize);
+    histIn.assign ((size_t) fftSize, 0.0f);
+    histOut.assign ((size_t) fftSize, 0.0f);
+    fftWork.assign ((size_t) fftSize * 2, 0.0f);
+    displayIn.assign (gridFreqs().size(), -120.0f);
+    displayOut.assign (gridFreqs().size(), -120.0f);
+    startTimerHz (30);
+}
+
+ZettaSmartEQAudioProcessor::~ZettaSmartEQAudioProcessor() { stopTimer(); }
+
+bool ZettaSmartEQAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    const auto out = layouts.getMainOutputChannelSet();
+    if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo()) return false;
+    return layouts.getMainInputChannelSet() == out;
+}
+
+void ZettaSmartEQAudioProcessor::prepareToPlay (double sampleRate, int)
+{
+    currentSampleRate = sampleRate;
+    for (int c = 0; c < 2; ++c)
+    {
+        hpf[c].reset(); lpf[c].reset();
+        for (auto& b : bands[c]) b.reset();
+    }
+    forceUpdate = true;
+    outGain.reset (sampleRate, 0.05);
+    outGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
+}
+
+ZettaSmartEQAudioProcessor::ParamSnapshot ZettaSmartEQAudioProcessor::readParams() const
+{
+    ParamSnapshot s;
+    auto v = [this] (const juce::String& id) { return apvts.getRawParameterValue (id)->load(); };
+    s.amount = v ("amount") * 0.01f;
+    s.hpfOn = v ("hpfOn"); s.hpfFreq = v ("hpfFreq");
+    s.lpfOn = v ("lpfOn"); s.lpfFreq = v ("lpfFreq");
+    for (int i = 0; i < kNumBands; ++i)
+    {
+        s.on[i] = v (bandId (i, "On"));
+        s.freq[i] = v (bandId (i, "Freq"));
+        s.gain[i] = v (bandId (i, "Gain"));
+        s.q[i] = v (bandId (i, "Q"));
+    }
+    return s;
+}
+
+void ZettaSmartEQAudioProcessor::updateFilters (double sr)
+{
+    const auto& s = lastSnapshot;
+    hpfActive = s.hpfOn > 0.5f;
+    lpfActive = s.lpfOn > 0.5f;
+    const auto hc = BiquadCoeffs::highPass (sr, s.hpfFreq);
+    const auto lc = BiquadCoeffs::lowPass (sr, s.lpfFreq);
+    for (int c = 0; c < 2; ++c) { hpf[c].c = hc; lpf[c].c = lc; }
+
+    for (int i = 0; i < kNumBands; ++i)
+    {
+        const float g = s.gain[i] * s.amount;
+        bandActive[i] = s.on[i] > 0.5f && std::abs (g) > 0.01f;
+        const auto bc = BiquadCoeffs::peak (sr, s.freq[i], s.q[i], g);
+        for (int c = 0; c < 2; ++c) bands[c][i].c = bc;
+    }
+}
+
+void ZettaSmartEQAudioProcessor::pushMono (juce::AbstractFifo& fifo, std::vector<float>& buf,
+                                           const juce::AudioBuffer<float>& b, int numCh, int n)
+{
+    if (numCh <= 0) return;
+    n = std::min (n, fifo.getFreeSpace());
+    int s1, n1, s2, n2;
+    fifo.prepareToWrite (n, s1, n1, s2, n2);
+    const float* l = b.getReadPointer (0);
+    const float* r = b.getReadPointer (numCh > 1 ? 1 : 0);
+    for (int i = 0; i < n1; ++i) buf[(size_t) (s1 + i)] = 0.5f * (l[i] + r[i]);
+    for (int i = 0; i < n2; ++i) buf[(size_t) (s2 + i)] = 0.5f * (l[n1 + i] + r[n1 + i]);
+    fifo.finishedWrite (n1 + n2);
+}
+
+void ZettaSmartEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+    const int numCh = std::min (getTotalNumOutputChannels(), 2);
+    const int n = buffer.getNumSamples();
+    for (int c = getTotalNumInputChannels(); c < getTotalNumOutputChannels(); ++c)
+        buffer.clear (c, 0, n);
+
+    pushMono (fifoIn, fifoInBuf, buffer, numCh, n);
+
+    const auto snap = readParams();
+    if (forceUpdate || ! (snap == lastSnapshot))
+    {
+        lastSnapshot = snap;
+        updateFilters (currentSampleRate.load());
+        forceUpdate = false;
+    }
+
+    for (int c = 0; c < numCh; ++c)
+    {
+        float* d = buffer.getWritePointer (c);
+        if (hpfActive) for (int i = 0; i < n; ++i) d[i] = hpf[c].process (d[i]);
+        for (int b = 0; b < kNumBands; ++b)
+            if (bandActive[b]) for (int i = 0; i < n; ++i) d[i] = bands[c][b].process (d[i]);
+        if (lpfActive) for (int i = 0; i < n; ++i) d[i] = lpf[c].process (d[i]);
+    }
+
+    outGain.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
+    for (int i = 0; i < n; ++i)
+    {
+        const float g = outGain.getNextValue();
+        for (int c = 0; c < numCh; ++c) buffer.getWritePointer (c)[i] *= g;
+    }
+
+    pushMono (fifoOut, fifoOutBuf, buffer, numCh, n);
+}
+
+// ------------------------------------------------------------------ analysis (message thread)
+
+bool ZettaSmartEQAudioProcessor::analyzeFrame (const std::vector<float>& hist, std::vector<double>& power, float& rmsDb)
+{
+    double sq = 0;
+    for (int i = 0; i < fftSize; ++i)
+    {
+        sq += (double) hist[(size_t) i] * hist[(size_t) i];
+        fftWork[(size_t) i] = hist[(size_t) i] * window[(size_t) i];
+    }
+    std::fill (fftWork.begin() + fftSize, fftWork.end(), 0.0f);
+    rmsDb = (float) (10.0 * std::log10 (sq / fftSize + 1.0e-20));
+
+    fft.performFrequencyOnlyForwardTransform (fftWork.data(), true);
+    power.resize ((size_t) fftSize / 2 + 1);
+    const double norm = 4.0 / fftSize; // Hann: sine of amplitude A -> magnitude A*N/4
+    for (size_t b = 0; b < power.size(); ++b)
+    {
+        const double m = fftWork[b] * norm;
+        power[b] = m * m;
+    }
+    return true;
+}
+
+void ZettaSmartEQAudioProcessor::consumeFifo (juce::AbstractFifo& fifo, std::vector<float>& buf,
+                                              std::vector<float>& hist, std::vector<float>& pending, bool isInput)
+{
+    const int avail = fifo.getNumReady();
+    if (avail > 0)
+    {
+        int s1, n1, s2, n2;
+        fifo.prepareToRead (avail, s1, n1, s2, n2);
+        pending.insert (pending.end(), buf.begin() + s1, buf.begin() + s1 + n1);
+        pending.insert (pending.end(), buf.begin() + s2, buf.begin() + s2 + n2);
+        fifo.finishedRead (n1 + n2);
+    }
+
+    // If the UI fell far behind, skip old audio (but never while learning).
+    if (! (isInput && learning) && pending.size() > (size_t) (kHop * 8))
+        pending.erase (pending.begin(), pending.end() - kHop * 4);
+
+    std::vector<double> power;
+    auto& display = isInput ? displayIn : displayOut;
+    const double sr = currentSampleRate.load();
+
+    while (pending.size() >= (size_t) kHop)
+    {
+        std::memmove (hist.data(), hist.data() + kHop, sizeof (float) * (size_t) (fftSize - kHop));
+        std::copy (pending.begin(), pending.begin() + kHop, hist.begin() + (fftSize - kHop));
+        pending.erase (pending.begin(), pending.begin() + kHop);
+
+        float rmsDb = -200.0f;
+        analyzeFrame (hist, power, rmsDb);
+
+        const auto grid = powerSpectrumToGridDb (power, sr, fftSize);
+        for (size_t i = 0; i < grid.size(); ++i)
+        {
+            const float g = std::max (grid[i], -120.0f);
+            float& d = display[i];
+            d += (g > d ? 0.5f : 0.12f) * (g - d);
+        }
+
+        if (isInput && learning && rmsDb > -60.0f && learnFrames.size() < 4000)
+        {
+            learnFrames.emplace_back (power.begin(), power.end());
+            learnFrameDb.push_back (rmsDb);
+        }
+    }
+}
+
+void ZettaSmartEQAudioProcessor::timerCallback()
+{
+    consumeFifo (fifoIn, fifoInBuf, histIn, pendingIn, true);
+    consumeFifo (fifoOut, fifoOutBuf, histOut, pendingOut, false);
+
+    if (learning)
+    {
+        const float secs = (float) (learnFrames.size() * (size_t) kHop / currentSampleRate.load());
+        learnProgress = juce::jlimit (0.0f, 1.0f, secs / kLearnSecondsNeeded);
+
+        if (learnProgress >= 1.0f)
+            finishLearning();
+        else if (juce::Time::getMillisecondCounterHiRes() - learnStartMs > kLearnTimeoutMs)
+        {
+            if (secs >= 1.0f) finishLearning();
+            else
+            {
+                learning = false;
+                explanation = "No signal detected. Press LEARN, then press Play in Cubase so audio reaches the plugin.";
+            }
+        }
+    }
+}
+
+void ZettaSmartEQAudioProcessor::toggleLearning()
+{
+    if (learning)
+    {
+        learning = false;
+        learnProgress = 0.0f;
+        explanation = "Learning cancelled.";
+        return;
+    }
+    learnFrames.clear();
+    learnFrameDb.clear();
+    pendingIn.clear();
+    learnProfile = (int) apvts.getRawParameterValue ("type")->load();
+    learnStartMs = juce::Time::getMillisecondCounterHiRes();
+    learnProgress = 0.0f;
+    learning = true;
+    explanation = "Listening as \"" + juce::String (getProfiles()[(size_t) learnProfile].name)
+                + "\"... play the loudest/most typical part (8 seconds of sound needed).";
+}
+
+void ZettaSmartEQAudioProcessor::setParam (const juce::String& id, float value)
+{
+    if (auto* p = apvts.getParameter (id))
+    {
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (p->convertTo0to1 (value));
+        p->endChangeGesture();
+    }
+}
+
+void ZettaSmartEQAudioProcessor::finishLearning()
+{
+    learning = false;
+    learnProgress = 1.0f;
+
+    // Only average the frames where the source is really playing (within 25 dB of its loudest).
+    const float loudest = learnFrameDb.empty() ? -200.0f : *std::max_element (learnFrameDb.begin(), learnFrameDb.end());
+    std::vector<double> avg ((size_t) fftSize / 2 + 1, 0.0);
+    int used = 0;
+    for (size_t f = 0; f < learnFrames.size(); ++f)
+    {
+        if (learnFrameDb[f] < loudest - 25.0f) continue;
+        for (size_t b = 0; b < avg.size(); ++b) avg[b] += learnFrames[f][b];
+        ++used;
+    }
+    const float secs = (float) (learnFrames.size() * (size_t) kHop / currentSampleRate.load());
+    learnFrames.clear();
+    learnFrameDb.clear();
+
+    if (used == 0) { explanation = "No signal detected."; return; }
+    for (auto& v : avg) v /= used;
+
+    const double sr = currentSampleRate.load();
+    const auto& prof = getProfiles()[(size_t) learnProfile];
+    const auto res = fitEq (prof, powerSpectrumToGridDb (avg, sr, fftSize), sr, secs);
+    if (! res.ok) { explanation = res.explanation; return; }
+
+    setParam ("hpfOn", res.hpfOn ? 1.0f : 0.0f);
+    setParam ("hpfFreq", res.hpfHz);
+    setParam ("lpfOn", res.lpfOn ? 1.0f : 0.0f);
+    setParam ("lpfFreq", res.lpfHz);
+    for (int i = 0; i < kNumBands; ++i)
+    {
+        const auto& b = res.bands[(size_t) i];
+        setParam (bandId (i, "On"), b.on ? 1.0f : 0.0f);
+        setParam (bandId (i, "Freq"), b.freq);
+        setParam (bandId (i, "Gain"), b.gainDb);
+        setParam (bandId (i, "Q"), b.q);
+    }
+
+    targetCurve = res.targetGridDb;
+    learnedProfile = learnProfile;
+    explanation = res.explanation;
+}
+
+float ZettaSmartEQAudioProcessor::getResponseDb (float hz) const
+{
+    const auto s = readParams();
+    const double sr = currentSampleRate.load();
+    double db = 0;
+    if (s.hpfOn > 0.5f) db += BiquadCoeffs::highPass (sr, s.hpfFreq).magnitudeDb (hz, sr);
+    if (s.lpfOn > 0.5f) db += BiquadCoeffs::lowPass (sr, s.lpfFreq).magnitudeDb (hz, sr);
+    for (int i = 0; i < kNumBands; ++i)
+        if (s.on[i] > 0.5f)
+            db += BiquadCoeffs::peak (sr, s.freq[i], s.q[i], s.gain[i] * s.amount).magnitudeDb (hz, sr);
+    return (float) db;
+}
+
+// ------------------------------------------------------------------ state
+
+void ZettaSmartEQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    auto state = apvts.copyState();
+    state.setProperty ("explanation", explanation, nullptr);
+    state.setProperty ("learnedProfile", learnedProfile, nullptr);
+    juce::StringArray t;
+    for (auto v : targetCurve) t.add (juce::String (v, 2));
+    state.setProperty ("targetCurve", t.joinIntoString (","), nullptr);
+    if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
+}
+
+void ZettaSmartEQAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    if (auto xml = getXmlFromBinary (data, sizeInBytes))
+    {
+        auto state = juce::ValueTree::fromXml (*xml);
+        if (! state.isValid()) return;
+        explanation = state.getProperty ("explanation", explanation).toString();
+        learnedProfile = (int) state.getProperty ("learnedProfile", -1);
+        targetCurve.clear();
+        juce::StringArray t;
+        t.addTokens (state.getProperty ("targetCurve", "").toString(), ",", "");
+        t.removeEmptyStrings();
+        for (auto& s : t) targetCurve.push_back (s.getFloatValue());
+        if (targetCurve.size() != gridFreqs().size()) targetCurve.clear();
+        apvts.replaceState (state);
+        forceUpdate = true;
+    }
+}
+
+juce::AudioProcessorEditor* ZettaSmartEQAudioProcessor::createEditor()
+{
+    return new ZettaSmartEQAudioProcessorEditor (*this);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new ZettaSmartEQAudioProcessor();
+}
