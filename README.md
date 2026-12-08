@@ -1,4 +1,4 @@
-# Zetta Smart EQ (stage 1)
+# Zetta Smart EQ (v0.2)
 
 Smart auto-EQ VST3 for Cubase. Pick the source type, press **LEARN**, play your part for ~8 seconds –
 the plugin measures the spectrum, compares it with a target curve for that source and builds the EQ itself.
@@ -16,6 +16,14 @@ Every move is explained in plain words.
 - Live spectrum: grey = input, cyan = output, gold dashed = target, magenta = EQ curve
 - Drag points (freq/gain), mouse wheel (Q), double-click (on/off, or add a band on empty space)
 - All parameters are automatable and saved with the Cubase project
+
+## How the analysis works (v0.2)
+1. **Tone** – the learned spectrum (1-octave smoothed) is compared with the target curve for the source.
+   The target is aligned where the source has its energy (weighted median), so a kick is judged on its low end
+   and hats on their top. Only broad, gentle bells (Q 0.5–1, 70 % of the difference, max 3 per result).
+   No boosts where the source has no energy, and no boosts in the 120–500 Hz mud zone (snare/clap excepted).
+2. **Resonances** (drums, percussion, guitar, vocals only) – narrow peaks that stick out of the source's own
+   smoothed spectrum get narrow cuts (max 3). Tonal synths/bass are skipped, so their harmonics are never notched.
 
 ## Build
 Push to GitHub – the included workflow builds the Windows VST3 automatically

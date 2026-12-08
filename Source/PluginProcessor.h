@@ -44,7 +44,7 @@ public:
     const juce::String& getExplanation() const { return explanation; }
     int getLearnedProfile() const { return learnedProfile; }
 
-    // Display data on the 1/12-octave grid (dB), updated ~30x per second.
+    // Display data on the 1/48-octave display grid (dB); target curve on the 1/12-octave analysis grid, updated ~30x per second.
     const std::vector<float>& getDisplayIn() const { return displayIn; }
     const std::vector<float>& getDisplayOut() const { return displayOut; }
     const std::vector<float>& getTargetCurve() const { return targetCurve; }
@@ -90,7 +90,7 @@ private:
     // Analysis (message thread)
     juce::dsp::FFT fft { fftOrder };
     std::vector<float> window, histIn, histOut, pendingIn, pendingOut, fftWork, readTmp;
-    std::vector<float> displayIn, displayOut, targetCurve;
+    std::vector<float> displayIn, displayOut, displayTmp, targetCurve;
     bool analyzeFrame (const std::vector<float>& hist, std::vector<double>& powerOut, float& rmsDb);
     void consumeFifo (juce::AbstractFifo& fifo, std::vector<float>& buf, std::vector<float>& hist, std::vector<float>& pending, bool isInput);
 

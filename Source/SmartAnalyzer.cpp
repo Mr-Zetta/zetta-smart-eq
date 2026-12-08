@@ -52,6 +52,47 @@ std::vector<float> powerSpectrumToGridDb (const std::vector<double>& p, double s
     return out;
 }
 
+const std::vector<float>& displayFreqs()
+{
+    static const std::vector<float> f = []
+    {
+        std::vector<float> v;
+        const int n = (int) std::floor (48.0 * std::log2 (20000.0 / 20.0)) + 1;
+        for (int i = 0; i < n; ++i) v.push_back ((float) (20.0 * std::pow (2.0, i / 48.0)));
+        return v;
+    }();
+    return f;
+}
+
+void powerToDisplayDb (const std::vector<double>& p, double sr, int N, std::vector<float>& out)
+{
+    const auto& g = displayFreqs();
+    out.resize (g.size());
+    const int nb = (int) p.size();
+    static thread_local std::vector<double> prefix;
+    prefix.resize ((size_t) nb + 1);
+    prefix[0] = 0;
+    for (int b = 0; b < nb; ++b) prefix[(size_t) b + 1] = prefix[(size_t) b] + p[(size_t) b];
+
+    const double binHz = sr / N;
+    const double half = std::pow (2.0, 1.0 / 12.0); // +-1/12 octave = 1/6 octave window
+    for (size_t i = 0; i < g.size(); ++i)
+    {
+        const double lo = g[i] / half / binHz, hi = g[i] * half / binHz;
+        const int b0 = std::max (1, (int) std::ceil (lo)), b1 = std::min (nb - 1, (int) std::floor (hi));
+        double v;
+        if (b1 >= b0) v = (prefix[(size_t) b1 + 1] - prefix[(size_t) b0]) / (b1 - b0 + 1);
+        else
+        {
+            const double pos = g[i] / binHz;
+            const int a = std::clamp ((int) std::floor (pos), 0, nb - 1), b = std::min (a + 1, nb - 1);
+            const double t = pos - a;
+            v = p[(size_t) a] * (1.0 - t) + p[(size_t) b] * t;
+        }
+        out[i] = (float) (10.0 * std::log10 (v + 1.0e-20));
+    }
+}
+
 static std::vector<float> smooth (const std::vector<float>& x, int radius)
 {
     std::vector<float> y (x.size());
@@ -87,139 +128,83 @@ static std::string fmtHz (float f)
     return b;
 }
 
-EqResult fitEq (const Profile& prof, const std::vector<float>& measuredRaw, double sr, float learnedSeconds)
+// Greedy bell fitting of a desired correction curve ("want", dB on the grid).
+// Puts a bell on the biggest remaining deviation, never twins or fights bands,
+// then re-fits all gains by least squares.
+static std::vector<EqBand> fitBands (const std::vector<float>& want, const std::vector<bool>& valid,
+                                     double sr, int maxBands, double qMin, double qMax,
+                                     float threshold, float maxCut, float maxBoost, float minOppositeOct)
 {
-    EqResult res;
     const auto& g = gridFreqs();
     const int n = (int) g.size();
-    if ((int) measuredRaw.size() != n) return res;
-
-    const auto m = smooth (measuredRaw, 2); // ~1/3 octave
-
-    // Where may the EQ act?
-    std::vector<bool> valid ((size_t) n, false);
-    float peakM = -200.0f;
-    for (int i = 0; i < n; ++i)
-    {
-        const float f = g[(size_t) i];
-        bool ok = f >= prof.fitLoHz && f <= prof.fitHiHz && f < 0.45 * sr;
-        if (prof.hpfHz > 0) ok = ok && f > prof.hpfHz * 1.3f;
-        if (prof.lpfHz > 0) ok = ok && f < prof.lpfHz * 0.8f;
-        valid[(size_t) i] = ok;
-        if (ok) peakM = std::max (peakM, m[(size_t) i]);
-    }
-
-    if (peakM < -100.0f)
-    {
-        res.explanation = "No usable signal was detected. Press Learn, then play the part in Cubase.";
-        return res;
-    }
-
-    // Align the target to the measured level (median of the difference).
-    std::vector<float> t ((size_t) n), diffs;
-    for (int i = 0; i < n; ++i)
-    {
-        t[(size_t) i] = targetDbAt (prof, g[(size_t) i]);
-        if (valid[(size_t) i]) diffs.push_back (m[(size_t) i] - t[(size_t) i]);
-    }
-    std::nth_element (diffs.begin(), diffs.begin() + (long) diffs.size() / 2, diffs.end());
-    const float offset = diffs[diffs.size() / 2];
-    for (auto& v : t) v += offset;
-
-    // Desired correction ("want"), smoothed to ~1/2 octave so we fix tonal balance, not noise.
-    std::vector<float> want ((size_t) n, 0.0f);
-    for (int i = 0; i < n; ++i)
-        want[(size_t) i] = t[(size_t) i] - m[(size_t) i];
-    want = smooth (want, 3);
-    for (int i = 0; i < n; ++i)
-    {
-        auto& v = want[(size_t) i];
-        if (! valid[(size_t) i]) { v = 0; continue; }
-        v = std::clamp (v, -prof.maxCutDb, prof.maxBoostDb);
-        if (m[(size_t) i] < peakM - 45.0f) v = std::min (v, 0.0f); // never boost "nothing" (only noise there)
-    }
-
-    // The suggested high-pass is part of the result, so the bells must account for it.
-    std::vector<float> hpfResp ((size_t) n, 0.0f);
-    if (prof.hpfHz > 0)
-    {
-        const auto hc = BiquadCoeffs::highPass (sr, prof.hpfHz);
-        for (int i = 0; i < n; ++i) hpfResp[(size_t) i] = (float) hc.magnitudeDb (g[(size_t) i], sr);
-    }
-
     std::vector<EqBand> placed;
     std::vector<bool> blocked ((size_t) n, false);
-    auto bandResp = [&] (const EqBand& b, int i)
-    { return (float) BiquadCoeffs::peak (sr, b.freq, b.q, b.gainDb).magnitudeDb (g[(size_t) i], sr); };
+
     auto residual = [&]
     {
         std::vector<float> r = want;
-        for (int i = 0; i < n; ++i) r[(size_t) i] -= hpfResp[(size_t) i];
         for (auto& b : placed)
-            for (int i = 0; i < n; ++i) r[(size_t) i] -= bandResp (b, i);
+        {
+            const auto c = BiquadCoeffs::peak (sr, b.freq, b.q, b.gainDb);
+            for (int i = 0; i < n; ++i) r[(size_t) i] -= (float) c.magnitudeDb (g[(size_t) i], sr);
+        }
         for (int i = 0; i < n; ++i) if (! valid[(size_t) i]) r[(size_t) i] = 0;
         return r;
     };
 
-    // Greedy placement: bell on the biggest remaining problem, repeat.
-    const int maxBands = std::min (prof.maxBands, kNumBands);
-    for (int iter = 0; iter < maxBands * 4 && (int) placed.size() <= maxBands; ++iter)
+    for (int iter = 0; iter < maxBands * 4 && maxBands > 0; ++iter)
     {
         const auto r = residual();
         int best = -1; float bestAbs = 0;
         for (int i = 0; i < n; ++i)
-            if (valid[(size_t) i] && ! blocked[(size_t) i] && std::abs (r[(size_t) i]) > bestAbs) { bestAbs = std::abs (r[(size_t) i]); best = i; }
-        if (best < 0 || bestAbs < 1.0f) break;
-
+            if (valid[(size_t) i] && ! blocked[(size_t) i] && std::abs (r[(size_t) i]) > bestAbs)
+            { bestAbs = std::abs (r[(size_t) i]); best = i; }
+        if (best < 0 || bestAbs < threshold) break;
         const float peak = r[(size_t) best];
 
-        // Opposite-direction twin of an existing band (e.g. +2 dB right next to -6 dB)? Skip that spot.
-        bool fights = false;
+        bool fights = false; EqBand* same = nullptr;
         for (auto& b : placed)
-            if (std::abs (std::log2 (b.freq / g[(size_t) best])) < 0.4f && b.gainDb * peak < 0) fights = true;
+        {
+            const float d = std::abs (std::log2 (b.freq / g[(size_t) best]));
+            if (d < minOppositeOct && b.gainDb * peak < 0) fights = true;
+            if (d < 0.35f && b.gainDb * peak > 0) same = &b;
+        }
         if (fights)
         {
             for (int k = std::max (0, best - 3); k <= std::min (n - 1, best + 3); ++k) blocked[(size_t) k] = true;
             continue;
         }
-
-        // Same region as an existing band with the same direction? Deepen that band instead of adding a twin.
-        EqBand* near = nullptr;
-        for (auto& b : placed)
-            if (std::abs (std::log2 (b.freq / g[(size_t) best])) < 0.5f && b.gainDb * peak > 0) near = &b;
-        if (near != nullptr)
+        if (same != nullptr)
         {
-            const float before = near->gainDb;
-            near->gainDb = std::clamp (near->gainDb + peak * 0.7f, -prof.maxCutDb, prof.maxBoostDb);
-            if (std::abs (near->gainDb - before) < 0.2f) break; // capped: nothing more to gain
+            const float before = same->gainDb;
+            same->gainDb = std::clamp (same->gainDb + peak * 0.7f, -maxCut, maxBoost);
+            if (std::abs (same->gainDb - before) < 0.2f)
+                for (int k = std::max (0, best - 2); k <= std::min (n - 1, best + 2); ++k) blocked[(size_t) k] = true;
             continue;
         }
-        if ((int) placed.size() == maxBands) break;
+        if ((int) placed.size() >= maxBands) break;
 
         const float half = std::abs (peak) * 0.5f;
         int L = best, R = best;
         while (L > 0 && r[(size_t) (L - 1)] * peak > 0 && std::abs (r[(size_t) (L - 1)]) > half) --L;
         while (R < n - 1 && r[(size_t) (R + 1)] * peak > 0 && std::abs (r[(size_t) (R + 1)]) > half) ++R;
 
-        const double bwOct = std::clamp ((double) (R - L + 1) / kPointsPerOctave, 0.25, 3.0);
+        const double bwOct = std::clamp ((double) (R - L + 1) / kPointsPerOctave, 0.15, 3.0);
         const double p2 = std::pow (2.0, bwOct);
-        const double qMax = peak > 0 ? 2.0 : 5.0; // narrow boosts sound bad; cuts may be surgical
         EqBand b;
         b.on = true;
         b.freq = std::sqrt (g[(size_t) L] * g[(size_t) R]);
-        b.q = (float) std::clamp (std::sqrt (p2) / (p2 - 1.0), 0.4, qMax);
-        b.gainDb = peak;
+        b.q = (float) std::clamp (std::sqrt (p2) / (p2 - 1.0), qMin, qMax);
+        b.gainDb = std::clamp (peak, -maxCut, maxBoost);
         placed.push_back (b);
     }
 
-    // Refinement: re-fit every gain so overlapping bands don't overshoot.
     for (int pass = 0; pass < 4; ++pass)
-    {
         for (auto& b : placed)
         {
             const float keep = b.gainDb;
             b.gainDb = 0.0f;
-            const auto r = residual(); // what's left for this band to do
+            const auto r = residual();
             const auto unit = BiquadCoeffs::peak (sr, b.freq, b.q, 6.0);
             double num = 0, den = 0;
             for (int i = 0; i < n; ++i)
@@ -229,18 +214,100 @@ EqResult fitEq (const Profile& prof, const std::vector<float>& measuredRaw, doub
                 num += s * r[(size_t) i]; den += s * s;
             }
             double gNew = den > 1e-6 ? num / den : keep;
-            if (gNew * keep < 0) gNew = 0; // never flip a band's direction
-            b.gainDb = (float) std::clamp (gNew, (double) -prof.maxCutDb, (double) prof.maxBoostDb);
+            if (gNew * keep < 0) gNew = 0;
+            b.gainDb = (float) std::clamp (gNew, (double) -maxCut, (double) maxBoost);
         }
+
+    placed.erase (std::remove_if (placed.begin(), placed.end(),
+                                  [] (const EqBand& b) { return std::abs (b.gainDb) < 0.7f; }), placed.end());
+    return placed;
+}
+
+EqResult fitEq (const Profile& prof, const std::vector<float>& measuredRaw, double sr, float learnedSeconds)
+{
+    EqResult res;
+    const auto& g = gridFreqs();
+    const int n = (int) g.size();
+    if ((int) measuredRaw.size() != n) return res;
+
+    const auto m6 = smooth (measuredRaw, 1);   // ~1/6 octave: shows resonances
+    const auto mOct = smooth (measuredRaw, 6); // ~1 octave: overall tonal balance
+
+    std::vector<bool> valid ((size_t) n, false);
+    float peakM = -200.0f;
+    for (int i = 0; i < n; ++i)
+    {
+        const float f = g[(size_t) i];
+        bool ok = f >= prof.fitLoHz && f <= prof.fitHiHz && f < 0.45 * sr;
+        if (prof.hpfHz > 0) ok = ok && f > prof.hpfHz * 1.3f;
+        valid[(size_t) i] = ok;
+        if (ok) peakM = std::max (peakM, mOct[(size_t) i]);
+    }
+    if (peakM < -100.0f)
+    {
+        res.explanation = "No usable signal was detected. Press LEARN, then play the part in Cubase.";
+        return res;
     }
 
-    placed.erase (std::remove_if (placed.begin(), placed.end(), [] (const EqBand& b) { return std::abs (b.gainDb) < 1.0f; }), placed.end());
-    std::sort (placed.begin(), placed.end(), [] (const EqBand& a, const EqBand& b) { return a.freq < b.freq; });
+    std::vector<bool> strong ((size_t) n);
+    for (int i = 0; i < n; ++i) strong[(size_t) i] = valid[(size_t) i] && mOct[(size_t) i] > peakM - 30.0f;
 
-    for (size_t i = 0; i < placed.size() && i < (size_t) kNumBands; ++i)
-        res.bands[i] = placed[i];
+    // Align the target where the source has its ENERGY (a kick is matched on its low end, hats on their top).
+    std::vector<float> t ((size_t) n);
+    std::vector<std::pair<float, double>> dw; // (difference, weight) -> weighted median, robust to one big bump
+    for (int i = 0; i < n; ++i)
+    {
+        t[(size_t) i] = targetDbAt (prof, g[(size_t) i]);
+        if (strong[(size_t) i])
+            dw.emplace_back (mOct[(size_t) i] - t[(size_t) i], std::pow (10.0, (mOct[(size_t) i] - peakM) / 20.0));
+    }
+    std::sort (dw.begin(), dw.end());
+    double total = 0; for (auto& p : dw) total += p.second;
+    double acc = 0; float offset = dw.empty() ? 0.0f : dw.back().first;
+    for (auto& p : dw) { acc += p.second; if (acc >= total * 0.5) { offset = p.first; break; } }
+    for (auto& v : t) v += offset;
+
+    // 1) Tone: broad, gentle moves toward the target (70 % of the difference).
+    std::vector<float> tone ((size_t) n, 0.0f);
+    for (int i = 0; i < n; ++i) tone[(size_t) i] = t[(size_t) i] - mOct[(size_t) i];
+    tone = smooth (tone, 8); // ~1.5 octave: tone moves must be broad and musical
+    for (int i = 0; i < n; ++i)
+    {
+        auto& v = tone[(size_t) i];
+        if (! valid[(size_t) i]) { v = 0; continue; }
+        v = std::clamp (v * 0.7f, -prof.maxCutDb, prof.maxBoostDb);
+        if (! strong[(size_t) i]) v = std::min (v, 0.0f); // never boost where the source has (almost) nothing
+        const float f = g[(size_t) i];
+        if (f >= prof.noBoostLoHz && f <= prof.noBoostHiHz) v = std::min (v, 0.0f); // never add mud
+    }
+    const auto toneBands = fitBands (tone, valid, sr, 3, 0.5, 1.0, 1.5f, prof.maxCutDb, prof.maxBoostDb, 1.3f);
+
+    // 2) Resonances: narrow peaks sticking out of the source's own smoothed spectrum.
+    std::vector<EqBand> resBands;
+    if (prof.fixResonances)
+    {
+        std::vector<float> want ((size_t) n, 0.0f);
+        std::vector<bool> resValid ((size_t) n, false);
+        for (int i = 0; i < n; ++i)
+        {
+            const float f = g[(size_t) i];
+            resValid[(size_t) i] = valid[(size_t) i] && strong[(size_t) i] && f >= prof.resLoHz && f <= prof.resHiHz;
+            const float excess = m6[(size_t) i] - mOct[(size_t) i];
+            if (resValid[(size_t) i] && excess > 3.0f)
+                want[(size_t) i] = -std::min ((excess - 2.0f) * 0.8f, 6.0f);
+        }
+        const int room = kNumBands - (int) toneBands.size();
+        resBands = fitBands (want, resValid, sr, std::min (3, room), 2.0, 8.0, 1.0f, 6.0f, 0.0f, 0.5f);
+    }
+
+    std::vector<EqBand> placed = toneBands;
+    placed.insert (placed.end(), resBands.begin(), resBands.end());
+    std::sort (placed.begin(), placed.end(), [] (const EqBand& a, const EqBand& b) { return a.freq < b.freq; });
+    if (placed.size() > (size_t) kNumBands) placed.resize ((size_t) kNumBands);
+
+    for (size_t i = 0; i < placed.size(); ++i) res.bands[i] = placed[i];
     for (size_t i = placed.size(); i < (size_t) kNumBands; ++i)
-    {   // spread unused bands so they are easy to grab in the UI
+    {
         res.bands[i].on = false;
         res.bands[i].freq = 100.0f * std::pow (2.0f, (float) i * 1.4f);
         res.bands[i].gainDb = 0.0f;
@@ -249,34 +316,34 @@ EqResult fitEq (const Profile& prof, const std::vector<float>& measuredRaw, doub
 
     res.hpfOn = prof.hpfHz > 0;
     res.hpfHz = prof.hpfHz > 0 ? prof.hpfHz : 30.0f;
-    res.lpfOn = prof.lpfHz > 0;
-    res.lpfHz = prof.lpfHz > 0 ? prof.lpfHz : 20000.0f;
+    res.lpfOn = false;
+    res.lpfHz = 20000.0f;
 
-    // Explanation
     char head[160];
-    std::snprintf (head, sizeof head, "Learned %.1f s as \"%s\". ", learnedSeconds, prof.name.c_str());
+    std::snprintf (head, sizeof head, "Learned %.1f s as \"%s\".\n", learnedSeconds, prof.name.c_str());
     std::string e = head;
-    if (placed.empty()) e += "Already well balanced - no bell bands needed.\n";
-    else
-    {
-        const auto worst = *std::max_element (placed.begin(), placed.end(),
-                                              [] (const EqBand& a, const EqBand& b) { return std::abs (a.gainDb) < std::abs (b.gainDb); });
-        e += "Biggest issue: " + fmtHz (worst.freq) + " (" + describeMove (worst.freq, worst.gainDb) + ").\n";
-    }
-    if (res.hpfOn)
-        e += "HPF " + fmtHz (res.hpfHz) + " - removes useless low energy below the source.\n";
+    if (res.hpfOn) e += "HPF " + fmtHz (res.hpfHz) + " - removes useless energy below the source.\n";
+    if (placed.empty()) e += "Tone is already close to the target - no bells needed.\n";
+    auto isRes = [&] (const EqBand& b)
+    { for (auto& r : resBands) if (std::abs (r.freq - b.freq) < 0.01f && std::abs (r.gainDb - b.gainDb) < 0.01f) return true; return false; };
     for (auto& b : placed)
     {
-        char line[200];
-        std::snprintf (line, sizeof line, "%+.1f dB @ %s (Q %.1f) - %s\n",
-                       b.gainDb, fmtHz (b.freq).c_str(), b.q, describeMove (b.freq, b.gainDb).c_str());
+        char line[220];
+        if (isRes (b))
+            std::snprintf (line, sizeof line, "RESONANCE %+.1f dB @ %s (narrow, Q %.1f) - tames a ringing peak\n",
+                           b.gainDb, fmtHz (b.freq).c_str(), b.q);
+        else
+            std::snprintf (line, sizeof line, "TONE      %+.1f dB @ %s (wide, Q %.1f) - %s\n",
+                           b.gainDb, fmtHz (b.freq).c_str(), b.q, describeMove (b.freq, b.gainDb).c_str());
         e += line;
     }
-    e += "Tip: use Amount to blend. Drag any point to adjust by ear.";
+    e += "Use AMOUNT to blend. Drag any point to adjust by ear.";
 
     res.explanation = e;
     res.targetGridDb = t;
-    res.measuredGridDb = m;
+    for (int i = 0; i < n; ++i)
+        if (! strong[(size_t) i]) res.targetGridDb[(size_t) i] = -999.0f; // not drawn: the source has no energy there
+    res.measuredGridDb = mOct;
     res.ok = true;
     return res;
 }

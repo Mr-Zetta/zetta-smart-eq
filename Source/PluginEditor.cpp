@@ -13,7 +13,7 @@ static juce::String fmtHz (float f)
 // ======================================================================= SpectrumView
 
 static constexpr float kEqRange = 18.0f;
-static constexpr float kSpecMin = -96.0f;
+static constexpr float kSpecMin = -100.0f, kSpecMax = 0.0f;
 
 float SpectrumView::xForFreq (float f) const  { return (float) getWidth() * std::log (f / 20.0f) / std::log (1000.0f); }
 float SpectrumView::freqForX (float x) const  { return 20.0f * std::pow (1000.0f, juce::jlimit (0.0f, 1.0f, x / (float) getWidth())); }
@@ -21,7 +21,7 @@ float SpectrumView::yForEqDb (float db) const { const float h = (float) getHeigh
 float SpectrumView::eqDbForY (float y) const  { const float h = (float) getHeight(); return (h * 0.5f - y) / (h * 0.5f - 12.0f) * kEqRange; }
 float SpectrumView::yForSpecDb (float db) const
 {
-    return juce::jmap (juce::jlimit (kSpecMin, 0.0f, db), kSpecMin, 0.0f, (float) getHeight(), 0.0f);
+    return juce::jmap (juce::jlimit (kSpecMin, kSpecMax, db), kSpecMin, kSpecMax, (float) getHeight(), 0.0f);
 }
 
 float SpectrumView::param (const juce::String& id) const { return proc.apvts.getRawParameterValue (id)->load(); }
@@ -82,78 +82,123 @@ juce::String SpectrumView::nodeLabel (int n) const
     return s;
 }
 
+// Smooth curve through points (quadratic segments between midpoints) - no "wooden" corners.
+static juce::Path smoothPath (const std::vector<juce::Point<float>>& pts)
+{
+    juce::Path p;
+    if (pts.size() < 2) return p;
+    p.startNewSubPath (pts[0]);
+    for (size_t i = 1; i + 1 < pts.size(); ++i)
+    {
+        const auto mid = (pts[i] + pts[i + 1]) * 0.5f;
+        p.quadraticTo (pts[i], mid);
+    }
+    p.lineTo (pts.back());
+    return p;
+}
+
+static constexpr float kTiltDbPerOct = 4.5f; // display tilt (like Pro-Q): a balanced mix looks roughly flat
+
 void SpectrumView::paint (juce::Graphics& g)
 {
     const auto b = getLocalBounds().toFloat();
-    g.setColour (panel);
+    const float H = b.getHeight(), W = b.getWidth();
+
+    juce::ColourGradient bgGrad (panel.brighter (0.05f), 0, 0, panel.darker (0.4f), 0, H, false);
+    g.setGradientFill (bgGrad);
     g.fillRoundedRectangle (b, 8.0f);
 
     // grid
     g.setFont (11.0f);
-    for (float f : { 30.f, 50.f, 100.f, 200.f, 500.f, 1000.f, 2000.f, 5000.f, 10000.f, 20000.f })
+    for (float f : { 30.f, 50.f, 100.f, 200.f, 500.f, 1000.f, 2000.f, 5000.f, 10000.f })
     {
         const float x = xForFreq (f);
-        g.setColour (grid);
-        g.drawVerticalLine ((int) x, 0.0f, b.getHeight());
+        g.setColour (grid.withAlpha (0.6f));
+        g.drawVerticalLine ((int) x, 0.0f, H);
         g.setColour (dim);
         g.drawText (f >= 1000 ? juce::String ((int) (f / 1000)) + "k" : juce::String ((int) f), (int) x + 3, getHeight() - 16, 40, 14, juce::Justification::left);
     }
     for (float db : { -12.f, -6.f, 0.f, 6.f, 12.f })
     {
         const float y = yForEqDb (db);
-        g.setColour (juce::exactlyEqual (db, 0.0f) ? grid.brighter (0.4f) : grid);
-        g.drawHorizontalLine ((int) y, 0.0f, b.getWidth());
+        g.setColour (juce::exactlyEqual (db, 0.0f) ? grid.brighter (0.5f) : grid.withAlpha (0.6f));
+        g.drawHorizontalLine ((int) y, 0.0f, W);
         g.setColour (dim);
         g.drawText ((db > 0 ? "+" : "") + juce::String ((int) db), getWidth() - 34, (int) y - 14, 30, 12, juce::Justification::right);
     }
 
-    const auto& freqs = gridFreqs();
-    auto specPath = [&] (const std::vector<float>& d, bool closed)
+    auto specPoints = [&] (const std::vector<float>& freqs, const std::vector<float>& d)
     {
-        juce::Path p;
+        std::vector<juce::Point<float>> pts;
+        pts.reserve (freqs.size());
         for (size_t i = 0; i < freqs.size() && i < d.size(); ++i)
         {
-            const float x = xForFreq (freqs[i]), y = yForSpecDb (d[i]);
-            if (i == 0) { if (closed) { p.startNewSubPath (x, b.getHeight()); p.lineTo (x, y); } else p.startNewSubPath (x, y); }
-            else p.lineTo (x, y);
+            const float tilt = kTiltDbPerOct * std::log2 (freqs[i] / 1000.0f);
+            pts.push_back ({ xForFreq (freqs[i]), yForSpecDb (d[i] + tilt) });
         }
-        if (closed) { p.lineTo (b.getWidth(), b.getHeight()); p.closeSubPath(); }
-        return p;
+        return pts;
     };
 
-    // input spectrum (filled), output spectrum (line)
-    g.setColour (dim.withAlpha (0.25f));
-    g.fillPath (specPath (proc.getDisplayIn(), true));
-    g.setColour (cyan.withAlpha (0.7f));
-    g.strokePath (specPath (proc.getDisplayOut(), false), juce::PathStrokeType (1.3f));
+    // input spectrum: soft filled area
+    {
+        auto pts = specPoints (displayFreqs(), proc.getDisplayIn());
+        if (! pts.empty())
+        {
+            juce::Path p = smoothPath (pts);
+            juce::Path fill (p);
+            fill.lineTo (pts.back().x, H); fill.lineTo (pts.front().x, H); fill.closeSubPath();
+            juce::ColourGradient grad (dim.withAlpha (0.35f), 0, 0, dim.withAlpha (0.05f), 0, H, false);
+            g.setGradientFill (grad);
+            g.fillPath (fill);
+            g.setColour (dim.withAlpha (0.5f));
+            g.strokePath (p, juce::PathStrokeType (1.0f, juce::PathStrokeType::curved));
+        }
+    }
+    // output spectrum: line
+    {
+        auto pts = specPoints (displayFreqs(), proc.getDisplayOut());
+        g.setColour (cyan.withAlpha (0.75f));
+        g.strokePath (smoothPath (pts), juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
 
     // target curve from the last Learn (only when the same type is selected)
     const auto& target = proc.getTargetCurve();
-    const int type = (int) param ("type");
-    if (! target.empty() && proc.getLearnedProfile() == type)
+    if (! target.empty() && proc.getLearnedProfile() == (int) param ("type"))
     {
-        juce::Path t = specPath (target, false);
+        // draw only where the source has energy (sentinel -999 = skip)
         juce::Path dashed;
-        const float dashes[] = { 5.0f, 4.0f };
-        juce::PathStrokeType (1.2f).createDashedStroke (dashed, t, dashes, 2);
-        g.setColour (gold.withAlpha (0.8f));
+        const float dashes[] = { 6.0f, 5.0f };
+        const auto& gf = gridFreqs();
+        size_t i = 0;
+        while (i < target.size())
+        {
+            while (i < target.size() && target[i] < -500.0f) ++i;
+            std::vector<float> f, d;
+            while (i < target.size() && target[i] >= -500.0f) { f.push_back (gf[i]); d.push_back (target[i]); ++i; }
+            if (f.size() > 1)
+            {
+                juce::Path seg;
+                juce::PathStrokeType (1.3f).createDashedStroke (seg, smoothPath (specPoints (f, d)), dashes, 2);
+                dashed.addPath (seg);
+            }
+        }
+        g.setColour (gold.withAlpha (0.75f));
         g.fillPath (dashed);
     }
 
-    // EQ curve
-    juce::Path eq;
-    const int w = getWidth();
-    for (int x = 0; x <= w; x += 2)
-    {
-        const float y = yForEqDb (juce::jlimit (-kEqRange - 6, kEqRange + 6, proc.getResponseDb (freqForX ((float) x))));
-        if (x == 0) eq.startNewSubPath ((float) x, y); else eq.lineTo ((float) x, y);
-    }
+    // EQ curve (1 px resolution)
+    std::vector<juce::Point<float>> eqPts;
+    for (int x = 0; x <= getWidth(); ++x)
+        eqPts.push_back ({ (float) x, yForEqDb (juce::jlimit (-kEqRange - 6, kEqRange + 6, proc.getResponseDb (freqForX ((float) x)))) });
+    juce::Path eq = smoothPath (eqPts);
     juce::Path fill (eq);
-    fill.lineTo ((float) w, yForEqDb (0)); fill.lineTo (0, yForEqDb (0)); fill.closeSubPath();
-    g.setColour (magenta.withAlpha (0.15f));
+    fill.lineTo (W, yForEqDb (0)); fill.lineTo (0, yForEqDb (0)); fill.closeSubPath();
+    g.setColour (magenta.withAlpha (0.18f));
     g.fillPath (fill);
+    g.setColour (magenta.withAlpha (0.35f));
+    g.strokePath (eq, juce::PathStrokeType (6.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded)); // glow
     g.setColour (magenta);
-    g.strokePath (eq, juce::PathStrokeType (2.2f));
+    g.strokePath (eq, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
     // nodes
     for (int n = 0; n < kNumBands + 2; ++n)
@@ -162,14 +207,18 @@ void SpectrumView::paint (juce::Graphics& g)
         const bool on = nodeOn (n);
         const float r = (n == hover || n == dragging) ? 9.0f : 7.0f;
         const juce::Colour c = n < kNumBands ? magenta : cyan;
-        if (on) { g.setColour (c); g.fillEllipse (p.x - r, p.y - r, 2 * r, 2 * r); g.setColour (bg); }
-        else    { g.setColour (c.withAlpha (0.5f)); g.drawEllipse (p.x - r, p.y - r, 2 * r, 2 * r, 1.5f); }
+        if (on)
+        {
+            g.setColour (c.withAlpha (0.25f));
+            g.fillEllipse (p.x - r - 4, p.y - r - 4, 2 * r + 8, 2 * r + 8);
+            g.setColour (c); g.fillEllipse (p.x - r, p.y - r, 2 * r, 2 * r); g.setColour (bg);
+        }
+        else { g.setColour (c.withAlpha (0.45f)); g.drawEllipse (p.x - r, p.y - r, 2 * r, 2 * r, 1.5f); }
         g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
         g.drawText (n < kNumBands ? juce::String (n + 1) : (n == kHpfNode ? "H" : "L"),
                     juce::Rectangle<float> (p.x - r, p.y - r, 2 * r, 2 * r), juce::Justification::centred);
     }
 
-    // hover info
     const int info = dragging >= 0 ? dragging : hover;
     if (info >= 0)
     {
@@ -178,14 +227,13 @@ void SpectrumView::paint (juce::Graphics& g)
         g.drawText (nodeLabel (info), 10, 8, getWidth() - 20, 18, juce::Justification::left);
     }
 
-    // learning overlay
     if (proc.isLearning())
     {
         g.setColour (gold);
         g.setFont (juce::FontOptions (15.0f, juce::Font::bold));
         g.drawText ("LISTENING... " + juce::String (juce::roundToInt (proc.getLearnProgress() * 100)) + "%",
                     getLocalBounds().removeFromTop (60), juce::Justification::centred);
-        g.fillRect (0.0f, b.getHeight() - 3.0f, b.getWidth() * proc.getLearnProgress(), 3.0f);
+        g.fillRect (0.0f, H - 3.0f, W * proc.getLearnProgress(), 3.0f);
     }
 }
 
@@ -337,7 +385,7 @@ ZettaSmartEQAudioProcessorEditor::ZettaSmartEQAudioProcessorEditor (ZettaSmartEQ
     setResizable (true, true);
     setResizeLimits (760, 500, 1600, 1000);
     setSize (940, 620);
-    startTimerHz (30);
+    startTimerHz (60);
 }
 
 ZettaSmartEQAudioProcessorEditor::~ZettaSmartEQAudioProcessorEditor()

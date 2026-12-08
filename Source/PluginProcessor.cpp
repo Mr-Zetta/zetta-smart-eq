@@ -5,7 +5,7 @@ using namespace zetta;
 
 static constexpr float kLearnSecondsNeeded = 8.0f;
 static constexpr double kLearnTimeoutMs = 45000.0;
-static constexpr int kHop = ZettaSmartEQAudioProcessor::fftSize / 4;
+static constexpr int kHop = ZettaSmartEQAudioProcessor::fftSize / 8;
 
 static juce::String bandId (int i, const char* what) { return "b" + juce::String (i + 1) + what; }
 
@@ -66,9 +66,9 @@ ZettaSmartEQAudioProcessor::ZettaSmartEQAudioProcessor()
     histIn.assign ((size_t) fftSize, 0.0f);
     histOut.assign ((size_t) fftSize, 0.0f);
     fftWork.assign ((size_t) fftSize * 2, 0.0f);
-    displayIn.assign (gridFreqs().size(), -120.0f);
-    displayOut.assign (gridFreqs().size(), -120.0f);
-    startTimerHz (30);
+    displayIn.assign (displayFreqs().size(), -120.0f);
+    displayOut.assign (displayFreqs().size(), -120.0f);
+    startTimerHz (60);
 }
 
 ZettaSmartEQAudioProcessor::~ZettaSmartEQAudioProcessor() { stopTimer(); }
@@ -233,12 +233,12 @@ void ZettaSmartEQAudioProcessor::consumeFifo (juce::AbstractFifo& fifo, std::vec
         float rmsDb = -200.0f;
         analyzeFrame (hist, power, rmsDb);
 
-        const auto grid = powerSpectrumToGridDb (power, sr, fftSize);
-        for (size_t i = 0; i < grid.size(); ++i)
+        powerToDisplayDb (power, sr, fftSize, displayTmp);
+        for (size_t i = 0; i < displayTmp.size(); ++i)
         {
-            const float g = std::max (grid[i], -120.0f);
+            const float v = std::max (displayTmp[i], -140.0f);
             float& d = display[i];
-            d += (g > d ? 0.5f : 0.12f) * (g - d);
+            d += (v > d ? 0.35f : 0.06f) * (v - d); // fast rise, slow smooth fall
         }
 
         if (isInput && learning && rmsDb > -60.0f && learnFrames.size() < 4000)

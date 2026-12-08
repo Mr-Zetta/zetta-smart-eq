@@ -23,11 +23,31 @@ int main (int argc, char** argv)
     zetta::Biquad hp;   hp.c = zetta::BiquadCoeffs::highPass (sr, 40.0);
 
     juce::AudioBuffer<float> buf (2, bs); juce::MidiBuffer midi;
+
+    // Optional: real audio file as source (argv[2] = path to .wav)
+    juce::AudioBuffer<float> file; int filePos = 0;
+    if (argc > 2 && juce::String (argv[2]).endsWithIgnoreCase (".wav"))
+    {
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (juce::File (juce::String (argv[2]))));
+        if (r == nullptr) { std::cout << "Cannot read file\n"; return 1; }
+        file.setSize (2, (int) r->lengthInSamples);
+        r->read (&file, 0, (int) r->lengthInSamples, 0, true, true);
+    }
     auto render = [&] (int blocks)
     {
         for (int k = 0; k < blocks; ++k)
         {
-            for (int i = 0; i < bs; ++i)
+            if (file.getNumSamples() > 0)
+            {
+                for (int i = 0; i < bs; ++i)
+                {
+                    buf.setSample (0, i, file.getSample (0, filePos));
+                    buf.setSample (1, i, file.getSample (file.getNumChannels() > 1 ? 1 : 0, filePos));
+                    filePos = (filePos + 1) % file.getNumSamples();
+                }
+            }
+            else for (int i = 0; i < bs; ++i)
             {
                 const float w = nd (rng);
                 b0 = 0.99765f * b0 + w * 0.0990460f; b1 = 0.96300f * b1 + w * 0.2965164f; b2 = 0.57000f * b2 + w * 1.0526913f;

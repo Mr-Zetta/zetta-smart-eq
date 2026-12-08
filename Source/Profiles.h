@@ -20,6 +20,9 @@ struct Profile
     float maxBoostDb = 4.0f;
     float maxCutDb = 8.0f;
     int maxBands = 6;
+    bool fixResonances = false; // narrow cuts on ringing peaks (drums, vocals) - off for tonal synths/bass
+    float resLoHz = 150.0f, resHiHz = 10000.0f;
+    float noBoostLoHz = 120.0f, noBoostHiHz = 500.0f; // the "mud zone": only cuts allowed here
 };
 
 const std::vector<Profile>& getProfiles();

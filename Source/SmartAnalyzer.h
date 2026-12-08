@@ -32,6 +32,12 @@ struct EqResult
 // Analysis grid: 1/12 octave from 20 Hz to 20 kHz.
 const std::vector<float>& gridFreqs();
 
+// Display grid: 1/48 octave, 20 Hz - 20 kHz (smooth curves on screen).
+const std::vector<float>& displayFreqs();
+
+// Power per FFT bin -> 1/6-octave smoothed dB on the display grid (fast, prefix sums).
+void powerToDisplayDb (const std::vector<double>& binPower, double sampleRate, int fftSize, std::vector<float>& out);
+
 // Averaged power per FFT bin (size fftSize/2+1) -> dB on the analysis grid.
 std::vector<float> powerSpectrumToGridDb (const std::vector<double>& binPower, double sampleRate, int fftSize);
 
