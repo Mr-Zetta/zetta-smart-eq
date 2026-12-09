@@ -16,6 +16,7 @@ struct Profile
     std::string label;     // text inside the submenu
     bool isGroup = false;
     bool isReference = false;
+    bool dataDriven = false; // target measured from real material (see DataCurves.h)
     std::vector<std::pair<float, float>> target; // {Hz, relative dB}
     float hpfHz = 0.0f;
     float lpfHz = 0.0f;

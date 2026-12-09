@@ -66,6 +66,8 @@ private:
 
     juce::ComboBox typeBox;
     juce::TextButton learnButton { "LEARN" };
+    juce::TextButton smartButton { "SMART" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> smartAttach;
     juce::Slider amountSlider, outputSlider;
     juce::Label amountLabel, outputLabel, typeLabel;
     juce::TextEditor explanationBox;

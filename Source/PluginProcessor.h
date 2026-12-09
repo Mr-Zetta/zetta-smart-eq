@@ -61,6 +61,7 @@ public:
     // Total EQ response (dB) at a frequency, using current parameter values.
     float getResponseDb (float hz) const;
 
+    static float learnSecondsNeeded; // seconds of sound LEARN listens to (tests may raise it)
     static constexpr int fftOrder = 13;
     static constexpr int fftSize = 1 << fftOrder;
 
@@ -72,7 +73,8 @@ private:
 
     struct ParamSnapshot
     {
-        float amount = 0, hpfOn = 0, hpfFreq = 0, lpfOn = 0, lpfFreq = 0;
+        float amount = 0, hpfOn = 0, hpfFreq = 0, lpfOn = 0, lpfFreq = 0, smartOn = 0;
+        float smart[zetta::kSmartBands] {};
         float on[zetta::kNumBands] {}, freq[zetta::kNumBands] {}, gain[zetta::kNumBands] {}, q[zetta::kNumBands] {};
         bool operator== (const ParamSnapshot& o) const { return std::memcmp (this, &o, sizeof (*this)) == 0; }
     };
@@ -81,6 +83,9 @@ private:
     // DSP (audio thread)
     zetta::Biquad hpf[2], lpf[2], bands[2][zetta::kNumBands];
     bool hpfActive = false, lpfActive = false, bandActive[zetta::kNumBands] {};
+    zetta::Biquad smartFilters[2][zetta::kSmartBands];
+    bool smartActive[zetta::kSmartBands] {};
+    std::array<std::atomic<float>, zetta::kSmartBands> smartGain {}; // learned smart-filter curve (dB, before AMOUNT)
     ParamSnapshot lastSnapshot;
     std::atomic<bool> forceUpdate { true };
     juce::LinearSmoothedValue<float> outGain;

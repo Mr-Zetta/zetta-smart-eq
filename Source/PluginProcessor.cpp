@@ -3,7 +3,7 @@
 
 using namespace zetta;
 
-static constexpr float kLearnSecondsNeeded = 8.0f;
+float ZettaSmartEQAudioProcessor::learnSecondsNeeded = 8.0f;
 static constexpr double kLearnTimeoutMs = 45000.0;
 static constexpr int kHop = ZettaSmartEQAudioProcessor::fftSize / 8;
 
@@ -19,8 +19,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout ZettaSmartEQAudioProcessor::
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "type", 1 }, "Source Type", types, 0));
 
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "amount", 1 }, "Amount",
-                                                       NormalisableRange<float> (0.0f, 100.0f, 0.1f), 100.0f,
+                                                       NormalisableRange<float> (0.0f, 100.0f, 0.1f), 70.0f,
                                                        AudioParameterFloatAttributes().withLabel ("%")));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { "smartOn", 1 }, "Smart Filter On", true));
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "output", 1 }, "Output",
                                                        NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f,
                                                        AudioParameterFloatAttributes().withLabel ("dB")));
@@ -87,6 +88,7 @@ void ZettaSmartEQAudioProcessor::prepareToPlay (double sampleRate, int)
     {
         hpf[c].reset(); lpf[c].reset();
         for (auto& b : bands[c]) b.reset();
+        for (auto& b : smartFilters[c]) b.reset();
     }
     forceUpdate = true;
     outGain.reset (sampleRate, 0.05);
@@ -100,6 +102,8 @@ ZettaSmartEQAudioProcessor::ParamSnapshot ZettaSmartEQAudioProcessor::readParams
     s.amount = v ("amount") * 0.01f;
     s.hpfOn = v ("hpfOn"); s.hpfFreq = v ("hpfFreq");
     s.lpfOn = v ("lpfOn"); s.lpfFreq = v ("lpfFreq");
+    s.smartOn = v ("smartOn");
+    for (int k = 0; k < kSmartBands; ++k) s.smart[k] = smartGain[(size_t) k].load();
     for (int i = 0; i < kNumBands; ++i)
     {
         s.on[i] = v (bandId (i, "On"));
@@ -125,6 +129,13 @@ void ZettaSmartEQAudioProcessor::updateFilters (double sr)
         bandActive[i] = s.on[i] > 0.5f && std::abs (g) > 0.01f;
         const auto bc = BiquadCoeffs::peak (sr, s.freq[i], s.q[i], g);
         for (int c = 0; c < 2; ++c) bands[c][i].c = bc;
+    }
+    for (int k = 0; k < kSmartBands; ++k)
+    {
+        const float g = s.smartOn > 0.5f ? s.smart[k] * s.amount : 0.0f;
+        smartActive[k] = std::abs (g) > 0.01f;
+        const auto sc = BiquadCoeffs::peak (sr, smartBandFreq (k), kSmartQ, g);
+        for (int c = 0; c < 2; ++c) smartFilters[c][k].c = sc;
     }
 }
 
@@ -164,6 +175,8 @@ void ZettaSmartEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     {
         float* d = buffer.getWritePointer (c);
         if (hpfActive) for (int i = 0; i < n; ++i) d[i] = hpf[c].process (d[i]);
+        for (int k = 0; k < kSmartBands; ++k)
+            if (smartActive[k]) for (int i = 0; i < n; ++i) d[i] = smartFilters[c][k].process (d[i]);
         for (int b = 0; b < kNumBands; ++b)
             if (bandActive[b]) for (int i = 0; i < n; ++i) d[i] = bands[c][b].process (d[i]);
         if (lpfActive) for (int i = 0; i < n; ++i) d[i] = lpf[c].process (d[i]);
@@ -257,7 +270,7 @@ void ZettaSmartEQAudioProcessor::timerCallback()
     if (learning)
     {
         const float secs = (float) (learnFrames.size() * (size_t) kHop / currentSampleRate.load());
-        learnProgress = juce::jlimit (0.0f, 1.0f, secs / kLearnSecondsNeeded);
+        learnProgress = juce::jlimit (0.0f, 1.0f, secs / learnSecondsNeeded);
 
         if (learnProgress >= 1.0f)
             finishLearning();
@@ -277,9 +290,12 @@ void ZettaSmartEQAudioProcessor::toggleLearning()
 {
     if (learning)
     {
+        // Stop early = take the result from what was heard so far (if there is enough).
+        const float secs = (float) (learnFrames.size() * (size_t) kHop / currentSampleRate.load());
+        if (secs >= 2.0f) { finishLearning(); return; }
         learning = false;
         learnProgress = 0.0f;
-        explanation = "Learning cancelled.";
+        explanation = "Learning cancelled (less than 2 seconds of sound was heard).";
         return;
     }
     const int typeIdx = (int) apvts.getRawParameterValue ("type")->load();
@@ -364,6 +380,8 @@ void ZettaSmartEQAudioProcessor::finishLearning()
         setParam (bandId (i, "Q"), b.q);
     }
 
+    for (int k = 0; k < kSmartBands; ++k) smartGain[(size_t) k] = res.smartGainsDb[(size_t) k];
+    setParam ("smartOn", 1.0f);
     targetCurve = res.targetGridDb;
     learnedProfile = learnProfile;
     explanation = res.explanation;
@@ -427,6 +445,10 @@ float ZettaSmartEQAudioProcessor::getResponseDb (float hz) const
     for (int i = 0; i < kNumBands; ++i)
         if (s.on[i] > 0.5f)
             db += BiquadCoeffs::peak (sr, s.freq[i], s.q[i], s.gain[i] * s.amount).magnitudeDb (hz, sr);
+    if (s.smartOn > 0.5f)
+        for (int k = 0; k < kSmartBands; ++k)
+            if (std::abs (s.smart[k] * s.amount) > 0.01f)
+                db += BiquadCoeffs::peak (sr, smartBandFreq (k), kSmartQ, s.smart[k] * s.amount).magnitudeDb (hz, sr);
     return (float) db;
 }
 
@@ -444,6 +466,9 @@ void ZettaSmartEQAudioProcessor::getStateInformation (juce::MemoryBlock& destDat
     for (auto v : referenceGrid) rg.add (juce::String (v, 2));
     state.setProperty ("referenceGrid", rg.joinIntoString (","), nullptr);
     state.setProperty ("referenceName", referenceName, nullptr);
+    juce::StringArray sg;
+    for (auto& v : smartGain) sg.add (juce::String (v.load(), 3));
+    state.setProperty ("smartGains", sg.joinIntoString (","), nullptr);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
 }
 
@@ -468,6 +493,11 @@ void ZettaSmartEQAudioProcessor::setStateInformation (const void* data, int size
         for (auto& v : rg) referenceGrid.push_back (v.getFloatValue());
         if (referenceGrid.size() != gridFreqs().size()) referenceGrid.clear();
         referenceName = state.getProperty ("referenceName", "").toString();
+        juce::StringArray sg;
+        sg.addTokens (state.getProperty ("smartGains", "").toString(), ",", "");
+        sg.removeEmptyStrings();
+        for (int k = 0; k < kSmartBands; ++k)
+            smartGain[(size_t) k] = (sg.size() == kSmartBands) ? sg[k].getFloatValue() : 0.0f;
         apvts.replaceState (state);
         forceUpdate = true;
     }

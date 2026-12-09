@@ -1,3 +1,4 @@
+#include <cstdlib>
 // Runs the real plugin processor offline: feeds coloured noise, presses Learn,
 // prints the resulting EQ and saves a screenshot of the editor.
 #include "PluginProcessor.h"
@@ -11,6 +12,7 @@ int main (int argc, char** argv)
     const float bumpHz = argc > 2 ? juce::String (argv[2]).getFloatValue() : 300.0f;
     const float bumpDb = argc > 3 ? juce::String (argv[3]).getFloatValue() : 8.0f;
 
+    if (auto* ls = std::getenv ("ZETTA_LEARN_SECONDS")) ZettaSmartEQAudioProcessor::learnSecondsNeeded = (float) std::atof (ls);
     ZettaSmartEQAudioProcessor proc;
     const double sr = 48000; const int bs = 512;
     proc.setPlayConfigDetails (2, 2, sr, bs);
@@ -72,6 +74,12 @@ int main (int argc, char** argv)
     while (proc.isLearning() && guard++ < 2000) render (3);
     render (60);
 
+    if (std::getenv ("ZETTA_RESP") != nullptr)
+    {
+        if (auto* a = proc.apvts.getParameter ("amount")) a->setValueNotifyingHost (1.0f); // full strength for comparison   // machine-readable EQ response on the 1/12-octave grid
+        for (auto f : zetta::gridFreqs()) std::cout << "RESP " << f << " " << proc.getResponseDb (f) << "\n";
+        return 0;
+    }
     std::cout << proc.getExplanation() << "\n\nParams:\n";
     for (auto* p : proc.getParameters())
         if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p))

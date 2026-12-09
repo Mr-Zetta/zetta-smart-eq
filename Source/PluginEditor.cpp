@@ -360,6 +360,15 @@ ZettaSmartEQAudioProcessorEditor::ZettaSmartEQAudioProcessorEditor (ZettaSmartEQ
     learnButton.setTooltip ("Press, then play your part in Cubase. The plugin listens for 8 seconds and builds the EQ.");
     addAndMakeVisible (learnButton);
 
+    smartButton.setClickingTogglesState (true);
+    smartButton.setColour (juce::TextButton::buttonColourId, panel);
+    smartButton.setColour (juce::TextButton::buttonOnColourId, cyan.darker (0.4f));
+    smartButton.setColour (juce::TextButton::textColourOffId, dim);
+    smartButton.setColour (juce::TextButton::textColourOnId, juce::Colours::white);
+    smartButton.setTooltip ("Smart filter on/off (the learned smooth curve). Compare with and without.");
+    addAndMakeVisible (smartButton);
+    smartAttach = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "smartOn", smartButton);
+
     for (auto* s : { &amountSlider, &outputSlider })
     {
         s->setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
@@ -494,6 +503,8 @@ void ZettaSmartEQAudioProcessorEditor::resized()
     typeBox.setBounds (typeCol.withSizeKeepingCentre (230, 34));
     top.removeFromLeft (12);
     learnButton.setBounds (top.removeFromLeft (150).withTrimmedTop (14).withSizeKeepingCentre (150, 40));
+    top.removeFromLeft (8);
+    smartButton.setBounds (top.removeFromLeft (80).withTrimmedTop (14).withSizeKeepingCentre (80, 40));
 
     area.removeFromBottom (24);
     auto bottom = area.removeFromBottom (150).reduced (16, 6);
@@ -507,7 +518,7 @@ void ZettaSmartEQAudioProcessorEditor::timerCallback()
 
     if (proc.isLearning())
     {
-        learnButton.setButtonText ("STOP (" + juce::String (juce::roundToInt (proc.getLearnProgress() * 100)) + "%)");
+        learnButton.setButtonText ("GET RESULT (" + juce::String (juce::roundToInt (proc.getLearnProgress() * 100)) + "%)");
         learnButton.setColour (juce::TextButton::buttonColourId, gold.darker (0.3f));
     }
     else

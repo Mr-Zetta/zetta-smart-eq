@@ -1,4 +1,5 @@
 #include "Profiles.h"
+#include "DataCurves.h"
 #include <cmath>
 
 namespace zetta
@@ -285,6 +286,12 @@ static std::vector<Profile> makeProfiles()
     r.isReference = true;
     r.noBoostLoHz = 0.0f; r.noBoostHiHz = 0.0f;
 
+    // Replace hand-made curves with curves measured from real material where we have data.
+    for (auto& p : v)
+    {
+        auto it = getDataCurves().find (p.name);
+        if (it != getDataCurves().end()) { p.target = it->second; p.dataDriven = true; }
+    }
     return v;
 }
 

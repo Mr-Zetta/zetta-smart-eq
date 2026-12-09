@@ -223,6 +223,82 @@ static std::vector<EqBand> fitBands (const std::vector<float>& want, const std::
     return placed;
 }
 
+float smartBandFreq (int k) { return (float) (20.0 * std::pow (2.0, k / 3.0)); }
+
+// Solve (A^T A + lambda I) x = A^T b for the smart-bank gains (small dense system, Gaussian elimination).
+static std::vector<double> solveRidge (const std::vector<std::vector<double>>& A, const std::vector<double>& b,
+                                       const std::vector<bool>& rowOk, int nb, double lambda)
+{
+    std::vector<std::vector<double>> M ((size_t) nb, std::vector<double> ((size_t) nb + 1, 0.0));
+    for (size_t r = 0; r < A.size(); ++r)
+    {
+        if (! rowOk[r]) continue;
+        for (int i = 0; i < nb; ++i)
+        {
+            M[(size_t) i][(size_t) nb] += A[r][(size_t) i] * b[r];
+            for (int j = 0; j < nb; ++j) M[(size_t) i][(size_t) j] += A[r][(size_t) i] * A[r][(size_t) j];
+        }
+    }
+    for (int i = 0; i < nb; ++i) M[(size_t) i][(size_t) i] += lambda;
+    for (int c = 0; c < nb; ++c)
+    {
+        int piv = c;
+        for (int r = c + 1; r < nb; ++r) if (std::abs (M[(size_t) r][(size_t) c]) > std::abs (M[(size_t) piv][(size_t) c])) piv = r;
+        std::swap (M[(size_t) c], M[(size_t) piv]);
+        const double d = M[(size_t) c][(size_t) c];
+        if (std::abs (d) < 1e-12) continue;
+        for (int r = 0; r < nb; ++r)
+        {
+            if (r == c) continue;
+            const double f = M[(size_t) r][(size_t) c] / d;
+            for (int k = c; k <= nb; ++k) M[(size_t) r][(size_t) k] -= f * M[(size_t) c][(size_t) k];
+        }
+    }
+    std::vector<double> x ((size_t) nb, 0.0);
+    for (int i = 0; i < nb; ++i)
+        if (std::abs (M[(size_t) i][(size_t) i]) > 1e-12) x[(size_t) i] = M[(size_t) i][(size_t) nb] / M[(size_t) i][(size_t) i];
+    return x;
+}
+
+// Fit the smart bank so that its summed response follows "desired" (dB on the analysis grid).
+static std::array<float, kSmartBands> fitSmartBank (const std::vector<float>& desired, double sr, float limitDb)
+{
+    const auto& g = gridFreqs();
+    const int n = (int) g.size();
+    std::vector<bool> rowOk ((size_t) n);
+    for (int i = 0; i < n; ++i) rowOk[(size_t) i] = g[(size_t) i] >= 22.0f && g[(size_t) i] < 0.45 * sr;
+
+    // unit shapes (response of a +1 dB bell)
+    std::vector<std::vector<double>> A ((size_t) n, std::vector<double> (kSmartBands, 0.0));
+    for (int k = 0; k < kSmartBands; ++k)
+    {
+        const auto c = BiquadCoeffs::peak (sr, smartBandFreq (k), kSmartQ, 1.0);
+        for (int i = 0; i < n; ++i) A[(size_t) i][(size_t) k] = c.magnitudeDb (g[(size_t) i], sr);
+    }
+
+    std::array<float, kSmartBands> gains {};
+    std::vector<double> target (desired.begin(), desired.end());
+    for (int iter = 0; iter < 3; ++iter)
+    {
+        std::vector<double> resid ((size_t) n, 0.0);
+        for (int i = 0; i < n; ++i)
+        {
+            double r = target[(size_t) i];
+            for (int k = 0; k < kSmartBands; ++k)
+                if (gains[(size_t) k] != 0.0f)
+                    r -= BiquadCoeffs::peak (sr, smartBandFreq (k), kSmartQ, gains[(size_t) k]).magnitudeDb (g[(size_t) i], sr);
+            resid[(size_t) i] = r;
+        }
+        const auto dg = solveRidge (A, resid, rowOk, kSmartBands, 0.3);
+        for (int k = 0; k < kSmartBands; ++k)
+        {
+            const bool usable = smartBandFreq (k) < 0.45 * sr;
+            gains[(size_t) k] = usable ? std::clamp (gains[(size_t) k] + (float) dg[(size_t) k], -limitDb - 3.0f, limitDb + 3.0f) : 0.0f;
+        }
+    }
+    return gains;
+}
+
 EqResult fitEq (const Profile& prof, const std::vector<float>& measuredRaw, double sr, float learnedSeconds)
 {
     EqResult res;
@@ -230,18 +306,18 @@ EqResult fitEq (const Profile& prof, const std::vector<float>& measuredRaw, doub
     const int n = (int) g.size();
     if ((int) measuredRaw.size() != n) return res;
 
-    const auto m6 = smooth (measuredRaw, 1);   // ~1/6 octave: shows resonances
-    const auto mOct = smooth (measuredRaw, 6); // ~1 octave: overall tonal balance
+    const auto m = smooth (measuredRaw, 2);   // ~1/3 octave
+    const auto m6 = smooth (measuredRaw, 1);
+    const auto mOct = smooth (measuredRaw, 6);
 
-    std::vector<bool> valid ((size_t) n, false);
+    const float lo = prof.dataDriven ? 25.0f : prof.fitLoHz;
+    const float hi = prof.dataDriven ? 18000.0f : prof.fitHiHz;
+    std::vector<bool> inRange ((size_t) n);
     float peakM = -200.0f;
     for (int i = 0; i < n; ++i)
     {
-        const float f = g[(size_t) i];
-        bool ok = f >= prof.fitLoHz && f <= prof.fitHiHz && f < 0.45 * sr;
-        if (prof.hpfHz > 0) ok = ok && f > prof.hpfHz * 1.3f;
-        valid[(size_t) i] = ok;
-        if (ok) peakM = std::max (peakM, mOct[(size_t) i]);
+        inRange[(size_t) i] = g[(size_t) i] >= lo && g[(size_t) i] <= hi && g[(size_t) i] < 0.45 * sr;
+        if (inRange[(size_t) i]) peakM = std::max (peakM, m[(size_t) i]);
     }
     if (peakM < -100.0f)
     {
@@ -249,40 +325,68 @@ EqResult fitEq (const Profile& prof, const std::vector<float>& measuredRaw, doub
         return res;
     }
 
+    // Where does the source actually have energy? Only there does the target mean anything.
     std::vector<bool> strong ((size_t) n);
-    for (int i = 0; i < n; ++i) strong[(size_t) i] = valid[(size_t) i] && mOct[(size_t) i] > peakM - 30.0f;
+    int nStrong = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        strong[(size_t) i] = inRange[(size_t) i] && m[(size_t) i] > peakM - 45.0f;
+        nStrong += strong[(size_t) i] ? 1 : 0;
+    }
 
-    // Align the target where the source has its ENERGY (a kick is matched on its low end, hats on their top).
+    const auto smoothedBal = smooth (measuredRaw, 6);
+    // Correction = target - measured, zero-mean over the source's range (only the SHAPE is changed, not the level).
     std::vector<float> t ((size_t) n);
-    std::vector<std::pair<float, double>> dw; // (difference, weight) -> weighted median, robust to one big bump
+    double sumD = 0;
     for (int i = 0; i < n; ++i)
     {
         t[(size_t) i] = targetDbAt (prof, g[(size_t) i]);
-        if (strong[(size_t) i])
-            dw.emplace_back (mOct[(size_t) i] - t[(size_t) i], std::pow (10.0, (mOct[(size_t) i] - peakM) / 20.0));
+        if (strong[(size_t) i]) sumD += t[(size_t) i] - smoothedBal[(size_t) i];
     }
-    std::sort (dw.begin(), dw.end());
-    double total = 0; for (auto& p : dw) total += p.second;
-    double acc = 0; float offset = dw.empty() ? 0.0f : dw.back().first;
-    for (auto& p : dw) { acc += p.second; if (acc >= total * 0.5) { offset = p.first; break; } }
-    for (auto& v : t) v += offset;
+    const float offset = (float) (sumD / std::max (1, nStrong));
+    for (auto& v : t) v -= offset;
 
-    // 1) Tone: broad, gentle moves toward the target (70 % of the difference).
-    std::vector<float> tone ((size_t) n, 0.0f);
-    for (int i = 0; i < n; ++i) tone[(size_t) i] = t[(size_t) i] - mOct[(size_t) i];
-    tone = smooth (tone, 8); // ~1.5 octave: tone moves must be broad and musical
+    const bool isMix = prof.section == "MIXES" || prof.name == "Universal";
+    const float limit = isMix ? 2.0f : (prof.isGroup ? 3.0f : 4.0f); // soft limit (tanh): big deviations are corrected gently
+
+    // Compare the target with the ~1-octave smoothed spectrum: the correction follows the tonal
+    // balance, not individual notes/harmonics (this is what makes the curve smooth and musical).
+    const auto mBal = smooth (measuredRaw, 6);
+    std::vector<float> desired ((size_t) n, 0.0f);
+    int firstStrong = -1, lastStrong = -1;
+    double sumDes = 0;
     for (int i = 0; i < n; ++i)
     {
-        auto& v = tone[(size_t) i];
-        if (! valid[(size_t) i]) { v = 0; continue; }
-        v = std::clamp (v * 0.7f, -prof.maxCutDb, prof.maxBoostDb);
-        if (! strong[(size_t) i]) v = std::min (v, 0.0f); // never boost where the source has (almost) nothing
-        const float f = g[(size_t) i];
-        if (f >= prof.noBoostLoHz && f <= prof.noBoostHiHz) v = std::min (v, 0.0f); // never add mud
+        if (! strong[(size_t) i]) continue;
+        desired[(size_t) i] = t[(size_t) i] - mBal[(size_t) i];
+        sumDes += desired[(size_t) i];
+        if (firstStrong < 0) firstStrong = i;
+        lastStrong = i;
     }
-    const auto toneBands = fitBands (tone, valid, sr, 3, 0.5, 1.0, 1.5f, prof.maxCutDb, prof.maxBoostDb, 1.3f);
+    const float meanDes = (float) (sumDes / std::max (1, nStrong));
+    // zero-mean (shape only); gaps inside the range are interpolated, values outside are held
+    std::vector<float> filled ((size_t) n, 0.0f);
+    int prevS = -1;
+    for (int i = 0; i < n; ++i)
+    {
+        if (strong[(size_t) i]) { filled[(size_t) i] = desired[(size_t) i] - meanDes; prevS = i; continue; }
+        int nextS = i + 1;
+        while (nextS < n && ! strong[(size_t) nextS]) ++nextS;
+        if (prevS < 0 && nextS >= n) continue;
+        if (prevS < 0)       filled[(size_t) i] = desired[(size_t) nextS] - meanDes;
+        else if (nextS >= n) filled[(size_t) i] = desired[(size_t) prevS] - meanDes;
+        else
+        {
+            const float a = (float) (i - prevS) / (float) (nextS - prevS);
+            filled[(size_t) i] = (1.0f - a) * (desired[(size_t) prevS] - meanDes) + a * (desired[(size_t) nextS] - meanDes);
+        }
+    }
+    for (int i = 0; i < n; ++i) desired[(size_t) i] = limit * std::tanh (filled[(size_t) i] / limit);
+    desired = smooth (desired, 1);
 
-    // 2) Resonances: narrow peaks sticking out of the source's own smoothed spectrum.
+    res.smartGainsDb = fitSmartBank (desired, sr, limit * 2.0f);
+
+    // Resonances: narrow ringing peaks that a smooth curve can't catch -> up to 2 narrow cuts.
     std::vector<EqBand> resBands;
     if (prof.fixResonances)
     {
@@ -291,22 +395,16 @@ EqResult fitEq (const Profile& prof, const std::vector<float>& measuredRaw, doub
         for (int i = 0; i < n; ++i)
         {
             const float f = g[(size_t) i];
-            resValid[(size_t) i] = valid[(size_t) i] && strong[(size_t) i] && f >= prof.resLoHz && f <= prof.resHiHz;
+            resValid[(size_t) i] = strong[(size_t) i] && f >= prof.resLoHz && f <= prof.resHiHz;
             const float excess = m6[(size_t) i] - mOct[(size_t) i];
-            if (resValid[(size_t) i] && excess > 3.0f)
-                want[(size_t) i] = -std::min ((excess - 2.0f) * 0.8f, 6.0f);
+            if (resValid[(size_t) i] && excess > 4.0f)
+                want[(size_t) i] = -std::min ((excess - 3.0f) * 0.8f, 6.0f);
         }
-        const int room = kNumBands - (int) toneBands.size();
-        resBands = fitBands (want, resValid, sr, std::min (3, room), 2.0, 8.0, 1.0f, 6.0f, 0.0f, 0.5f);
+        resBands = fitBands (want, resValid, sr, 2, 3.0, 8.0, 1.5f, 6.0f, 0.0f, 0.5f);
     }
-
-    std::vector<EqBand> placed = toneBands;
-    placed.insert (placed.end(), resBands.begin(), resBands.end());
-    std::sort (placed.begin(), placed.end(), [] (const EqBand& a, const EqBand& b) { return a.freq < b.freq; });
-    if (placed.size() > (size_t) kNumBands) placed.resize ((size_t) kNumBands);
-
-    for (size_t i = 0; i < placed.size(); ++i) res.bands[i] = placed[i];
-    for (size_t i = placed.size(); i < (size_t) kNumBands; ++i)
+    std::sort (resBands.begin(), resBands.end(), [] (const EqBand& a, const EqBand& b) { return a.freq < b.freq; });
+    for (size_t i = 0; i < resBands.size(); ++i) res.bands[i] = resBands[i];
+    for (size_t i = resBands.size(); i < (size_t) kNumBands; ++i)
     {
         res.bands[i].on = false;
         res.bands[i].freq = 100.0f * std::pow (2.0f, (float) i * 1.4f);
@@ -314,37 +412,75 @@ EqResult fitEq (const Profile& prof, const std::vector<float>& measuredRaw, doub
         res.bands[i].q = 1.0f;
     }
 
-    res.hpfOn = prof.hpfHz > 0;
-    res.hpfHz = prof.hpfHz > 0 ? prof.hpfHz : 30.0f;
+    // High-pass is only suggested (smart:EQ doesn't add one either) - the H point is ready to switch on.
+    res.hpfOn = false;
+    res.hpfHz = prof.hpfHz > 20.0f ? prof.hpfHz : 30.0f;
     res.lpfOn = false;
     res.lpfHz = 20000.0f;
 
-    char head[160];
-    std::snprintf (head, sizeof head, "Learned %.1f s as \"%s\".\n", learnedSeconds, prof.name.c_str());
+    // Explanation: the main moves of the smart curve.
+    std::vector<float> curve ((size_t) n, 0.0f);
+    for (int k = 0; k < kSmartBands; ++k)
+    {
+        if (res.smartGainsDb[(size_t) k] == 0.0f) continue;
+        const auto c = BiquadCoeffs::peak (sr, smartBandFreq (k), kSmartQ, res.smartGainsDb[(size_t) k]);
+        for (int i = 0; i < n; ++i) curve[(size_t) i] += (float) c.magnitudeDb (g[(size_t) i], sr);
+    }
+    std::vector<std::pair<float, int>> extrema;
+    for (int i = 1; i < n - 1; ++i)
+    {
+        const float v = curve[(size_t) i];
+        if (! strong[(size_t) i] || std::abs (v) < 1.5f) continue;
+        if ((v > 0 && v >= curve[(size_t) i - 1] && v >= curve[(size_t) i + 1]) ||
+            (v < 0 && v <= curve[(size_t) i - 1] && v <= curve[(size_t) i + 1]))
+            extrema.emplace_back (std::abs (v), i);
+    }
+    std::sort (extrema.rbegin(), extrema.rend());
+    {   // keep the biggest move per region (no "+3.9 @ 40 Hz" and "+3.9 @ 50 Hz" twins)
+        std::vector<std::pair<float, int>> kept;
+        for (auto& ex : extrema)
+        {
+            bool near = false;
+            for (auto& k : kept)
+                if (std::abs (k.second - ex.second) < 8 && curve[(size_t) k.second] * curve[(size_t) ex.second] > 0) near = true;
+            if (! near) kept.push_back (ex);
+        }
+        extrema = kept;
+    }
+    if (extrema.size() > 4) extrema.resize (4);
+    std::sort (extrema.begin(), extrema.end(), [] (auto& a, auto& b) { return a.second < b.second; });
+
+    char head[200];
+    std::snprintf (head, sizeof head, "Learned %.1f s as \"%s\"%s.\n", learnedSeconds, prof.name.c_str(),
+                   prof.dataDriven ? " (curve measured from real material)" : "");
     std::string e = head;
-    if (res.hpfOn) e += "HPF " + fmtHz (res.hpfHz) + " - removes useless energy below the source.\n";
-    if (placed.empty()) e += "Tone is already close to the target - no bells needed.\n";
-    auto isRes = [&] (const EqBand& b)
-    { for (auto& r : resBands) if (std::abs (r.freq - b.freq) < 0.01f && std::abs (r.gainDb - b.gainDb) < 0.01f) return true; return false; };
-    for (auto& b : placed)
+    if (extrema.empty()) e += "SMART  Tone is already close to the target - only tiny changes.\n";
+    for (auto& [mag, i] : extrema)
     {
         char line[220];
-        if (isRes (b))
-            std::snprintf (line, sizeof line, "RESONANCE %+.1f dB @ %s (narrow, Q %.1f) - tames a ringing peak\n",
-                           b.gainDb, fmtHz (b.freq).c_str(), b.q);
-        else
-            std::snprintf (line, sizeof line, "TONE      %+.1f dB @ %s (wide, Q %.1f) - %s\n",
-                           b.gainDb, fmtHz (b.freq).c_str(), b.q, describeMove (b.freq, b.gainDb).c_str());
+        const float v = curve[(size_t) i];
+        std::snprintf (line, sizeof line, "SMART  %+.1f dB around %s - %s\n", v, fmtHz (g[(size_t) i]).c_str(),
+                       describeMove (g[(size_t) i], v).c_str());
         e += line;
     }
-    e += "Use AMOUNT to blend. Drag any point to adjust by ear.";
+    for (auto& b : resBands)
+    {
+        char line[220];
+        std::snprintf (line, sizeof line, "RESONANCE %+.1f dB @ %s (narrow, Q %.1f) - tames a ringing peak\n",
+                       b.gainDb, fmtHz (b.freq).c_str(), b.q);
+        e += line;
+    }
+    if (prof.hpfHz > 20.0f)
+        e += "Tip: switch on the H point for a high-pass around " + fmtHz (prof.hpfHz) + " if the low end is not needed.\n";
+    e += "Use AMOUNT to blend. Drag points to add your own moves.";
 
     res.explanation = e;
     res.targetGridDb = t;
     for (int i = 0; i < n; ++i)
-        if (! strong[(size_t) i]) res.targetGridDb[(size_t) i] = -999.0f; // not drawn: the source has no energy there
-    res.measuredGridDb = mOct;
+        if (! strong[(size_t) i]) res.targetGridDb[(size_t) i] = -999.0f;
+    res.measuredGridDb = m;
     res.ok = true;
     return res;
 }
+
 } // namespace zetta
