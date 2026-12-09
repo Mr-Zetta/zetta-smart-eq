@@ -7,7 +7,7 @@ Every move is explained in plain words.
 ![screenshot](docs/screenshot.png)
 
 ## Features
-- SOURCE menu with sub-menus (63 profiles):
+- SOURCE menu with sub-menus (68 profiles):
   - Universal
   - Instruments: Drums (Kick, 808, Snare, Clap, Closed/Open HiHat, Ride, Crash/Cymbals, Toms, Rim, Shaker, Percussion),
     Bass (Bass, Sub, Synth Bass, Reese), Synth (Lead, Pad, Poly, Arp/Pluck, Vocal Chops, FX/Riser),
