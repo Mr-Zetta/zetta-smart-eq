@@ -282,6 +282,12 @@ void ZettaSmartEQAudioProcessor::toggleLearning()
         explanation = "Learning cancelled.";
         return;
     }
+    const int typeIdx = (int) apvts.getRawParameterValue ("type")->load();
+    if (getProfiles()[(size_t) typeIdx].isReference && referenceGrid.empty())
+    {
+        explanation = "Load a reference track first: open the SOURCE menu -> Load Reference...";
+        return;
+    }
     learnFrames.clear();
     learnFrameDb.clear();
     pendingIn.clear();
@@ -326,7 +332,22 @@ void ZettaSmartEQAudioProcessor::finishLearning()
     for (auto& v : avg) v /= used;
 
     const double sr = currentSampleRate.load();
-    const auto& prof = getProfiles()[(size_t) learnProfile];
+    zetta::Profile prof = getProfiles()[(size_t) learnProfile];
+    if (prof.isReference)
+    {
+        if (referenceGrid.empty()) { explanation = "Load a reference track first."; return; }
+        prof.target.clear();
+        const auto& gf = gridFreqs();
+        // smooth the reference exactly like the measured spectrum (~1 octave) so only tonal balance is matched
+        for (size_t i = 0; i < gf.size(); ++i)
+        {
+            double sum = 0; int cnt = 0;
+            for (int k = (int) i - 6; k <= (int) i + 6; ++k)
+                if (k >= 0 && k < (int) gf.size()) { sum += referenceGrid[(size_t) k]; ++cnt; }
+            prof.target.emplace_back (gf[i], (float) (sum / cnt));
+        }
+        prof.name = "Reference: " + referenceName.toStdString();
+    }
     const auto res = fitEq (prof, powerSpectrumToGridDb (avg, sr, fftSize), sr, secs);
     if (! res.ok) { explanation = res.explanation; return; }
 
@@ -346,6 +367,54 @@ void ZettaSmartEQAudioProcessor::finishLearning()
     targetCurve = res.targetGridDb;
     learnedProfile = learnProfile;
     explanation = res.explanation;
+}
+
+bool ZettaSmartEQAudioProcessor::loadReference (const juce::File& file, juce::String& error)
+{
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (file));
+    if (reader == nullptr) { error = "Cannot read this file (use WAV, AIFF, FLAC, OGG or MP3)."; return false; }
+
+    const double sr = reader->sampleRate;
+    const auto total = (juce::int64) std::min<double> ((double) reader->lengthInSamples, sr * 300.0); // max 5 minutes
+    const int hop = fftSize / 2;
+    juce::AudioBuffer<float> block ((int) juce::jmax (1u, reader->numChannels), hop);
+    std::vector<float> hist ((size_t) fftSize, 0.0f);
+    std::vector<double> power, avg ((size_t) fftSize / 2 + 1, 0.0);
+    std::vector<std::vector<float>> frames; std::vector<float> frameDb;
+
+    for (juce::int64 pos = 0; pos + hop <= total; pos += hop)
+    {
+        reader->read (&block, 0, hop, pos, true, true);
+        std::memmove (hist.data(), hist.data() + hop, sizeof (float) * (size_t) (fftSize - hop));
+        for (int i = 0; i < hop; ++i)
+        {
+            float m = 0;
+            for (int c = 0; c < block.getNumChannels(); ++c) m += block.getSample (c, i);
+            hist[(size_t) (fftSize - hop + i)] = m / (float) block.getNumChannels();
+        }
+        float rmsDb = -200.0f;
+        analyzeFrame (hist, power, rmsDb);
+        if (rmsDb > -60.0f) { frames.emplace_back (power.begin(), power.end()); frameDb.push_back (rmsDb); }
+    }
+    if (frames.size() < 8) { error = "The file is too short or silent."; return false; }
+
+    const float loudest = *std::max_element (frameDb.begin(), frameDb.end());
+    int used = 0;
+    for (size_t f = 0; f < frames.size(); ++f)
+    {
+        if (frameDb[f] < loudest - 25.0f) continue;
+        for (size_t b = 0; b < avg.size(); ++b) avg[b] += frames[f][b];
+        ++used;
+    }
+    for (auto& v : avg) v /= juce::jmax (1, used);
+
+    referenceGrid = powerSpectrumToGridDb (avg, sr, fftSize);
+    referenceName = file.getFileNameWithoutExtension();
+    explanation = "Reference loaded: \"" + referenceName + "\" (" + juce::String (juce::roundToInt (frames.size() * (size_t) hop / sr))
+                + " s analysed). Select \"Reference Track\", press LEARN and play your track.";
+    return true;
 }
 
 float ZettaSmartEQAudioProcessor::getResponseDb (float hz) const
@@ -371,6 +440,10 @@ void ZettaSmartEQAudioProcessor::getStateInformation (juce::MemoryBlock& destDat
     juce::StringArray t;
     for (auto v : targetCurve) t.add (juce::String (v, 2));
     state.setProperty ("targetCurve", t.joinIntoString (","), nullptr);
+    juce::StringArray rg;
+    for (auto v : referenceGrid) rg.add (juce::String (v, 2));
+    state.setProperty ("referenceGrid", rg.joinIntoString (","), nullptr);
+    state.setProperty ("referenceName", referenceName, nullptr);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
 }
 
@@ -388,6 +461,13 @@ void ZettaSmartEQAudioProcessor::setStateInformation (const void* data, int size
         t.removeEmptyStrings();
         for (auto& s : t) targetCurve.push_back (s.getFloatValue());
         if (targetCurve.size() != gridFreqs().size()) targetCurve.clear();
+        referenceGrid.clear();
+        juce::StringArray rg;
+        rg.addTokens (state.getProperty ("referenceGrid", "").toString(), ",", "");
+        rg.removeEmptyStrings();
+        for (auto& v : rg) referenceGrid.push_back (v.getFloatValue());
+        if (referenceGrid.size() != gridFreqs().size()) referenceGrid.clear();
+        referenceName = state.getProperty ("referenceName", "").toString();
         apvts.replaceState (state);
         forceUpdate = true;
     }

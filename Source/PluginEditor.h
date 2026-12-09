@@ -73,7 +73,11 @@ private:
 
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ComboAttachment = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
-    std::unique_ptr<ComboAttachment> typeAttach;
+    std::unique_ptr<juce::ParameterAttachment> typeAttach;
+    std::unique_ptr<juce::FileChooser> fileChooser;
+    void buildTypeMenu();
+    void chooseReference();
+    static constexpr int kLoadReferenceId = 10000;
     std::unique_ptr<SliderAttachment> amountAttach, outputAttach;
 
     juce::String lastExplanation;

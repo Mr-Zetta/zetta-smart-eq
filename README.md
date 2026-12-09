@@ -1,4 +1,4 @@
-# Zetta Smart EQ (v0.2)
+# Zetta Smart EQ (v0.3)
 
 Smart auto-EQ VST3 for Cubase. Pick the source type, press **LEARN**, play your part for ~8 seconds –
 the plugin measures the spectrum, compares it with a target curve for that source and builds the EQ itself.
@@ -6,16 +6,22 @@ Every move is explained in plain words.
 
 ![screenshot](docs/screenshot.png)
 
-## Features (stage 1)
-- Source types – instruments: Kick, Sub Bass, Bass, Snare, Clap, Closed Hats, Open Hats, Percussion, Lead, Pad,
-  Arp / Pluck, Strings, Keys / Piano, Guitar, Lead Vocal, Backing Vocals
-- Groups / buses: Drums, Bass, Percussion, Vocals, Synths / Music, Mix Bus
-- LEARN: 8 s of active audio, silence is ignored, quiet tails are ignored (only frames within 25 dB of the loudest)
-- Auto high-pass per source + up to 6 bell bands
-- AMOUNT (0–100 %) blends the bells, OUTPUT trims level
+## Features
+- SOURCE menu with sub-menus (63 profiles):
+  - Universal
+  - Instruments: Drums (Kick, 808, Snare, Clap, Closed/Open HiHat, Ride, Crash/Cymbals, Toms, Rim, Shaker, Percussion),
+    Bass (Bass, Sub, Synth Bass, Reese), Synth (Lead, Pad, Poly, Arp/Pluck, Vocal Chops, FX/Riser),
+    Keys (Piano, Electric Piano, Organ), Guitar (Acoustic, Electric), Strings (Ensemble, Violin, Viola, Cello, Double Bass),
+    Brass & Winds, Vocals (High, Low, Rap, Backing, Choir), Speech (Male, Female)
+  - Groups / Buses: Drums, Tops, Percussion, Bass, Vocals, Synths
+  - Mixes: Electronic (EDM, House, Techno, Bass Music), Hip Hop (Trap, Classic), Pop (Modern, KPop, 90s), RnB & Soul,
+    Reggae (Reggaeton, Dub), Rock, Metal, Punk, Funk, Jazz, Acoustic, Classical
+  - Reference Track: "Load Reference..." analyses a WAV/AIFF/FLAC/OGG/MP3 file (up to 5 min); its average spectrum becomes the target
+- LEARN: 8 s of active audio; silence and quiet tails are ignored
+- Auto high-pass per source + up to 6 bells, AMOUNT / OUTPUT
+- Plain-English explanation of every move (TONE vs RESONANCE)
 - Live spectrum: grey = input, cyan = output, gold dashed = target, magenta = EQ curve
 - Drag points (freq/gain), mouse wheel (Q), double-click (on/off, or add a band on empty space)
-- All parameters are automatable and saved with the Cubase project
 
 ## How the analysis works (v0.2)
 1. **Tone** – the learned spectrum (1-octave smoothed) is compared with the target curve for the source.

@@ -44,6 +44,11 @@ public:
     const juce::String& getExplanation() const { return explanation; }
     int getLearnedProfile() const { return learnedProfile; }
 
+    // Reference track: its average spectrum becomes the target for the "Reference Track" profile.
+    bool loadReference (const juce::File& file, juce::String& error);
+    bool hasReference() const { return ! referenceGrid.empty(); }
+    const juce::String& getReferenceName() const { return referenceName; }
+
     // Display data on the 1/48-octave display grid (dB); target curve on the 1/12-octave analysis grid, updated ~30x per second.
     const std::vector<float>& getDisplayIn() const { return displayIn; }
     const std::vector<float>& getDisplayOut() const { return displayOut; }
@@ -102,6 +107,8 @@ private:
     double learnStartMs = 0;
     std::vector<std::vector<float>> learnFrames; // power per bin
     std::vector<float> learnFrameDb;
+    std::vector<float> referenceGrid; // dB on the 1/12-octave analysis grid
+    juce::String referenceName;
     juce::String explanation { "Choose the source type, press LEARN and play your part." };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ZettaSmartEQAudioProcessor)

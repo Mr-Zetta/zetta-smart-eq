@@ -10,12 +10,16 @@ namespace zetta
 // where the EQ is allowed to work, and how hard it may push.
 struct Profile
 {
-    std::string name;
+    std::string name;      // unique, shown in automation / host
+    std::string section;   // "", "INSTRUMENTS", "GROUPS / BUSES", "MIXES", "REFERENCE"
+    std::string submenu;   // e.g. "Drums" (empty = directly in the section)
+    std::string label;     // text inside the submenu
     bool isGroup = false;
+    bool isReference = false;
     std::vector<std::pair<float, float>> target; // {Hz, relative dB}
-    float hpfHz = 0.0f;        // 0 = no high-pass suggested
-    float lpfHz = 0.0f;        // 0 = no low-pass suggested
-    float fitLoHz = 20.0f;     // EQ only acts inside this range
+    float hpfHz = 0.0f;
+    float lpfHz = 0.0f;
+    float fitLoHz = 20.0f;
     float fitHiHz = 20000.0f;
     float maxBoostDb = 4.0f;
     float maxCutDb = 8.0f;
@@ -26,7 +30,7 @@ struct Profile
 };
 
 const std::vector<Profile>& getProfiles();
-int getNumInstrumentProfiles(); // profiles [0, n) are instruments, the rest are groups
+int getReferenceProfileIndex();
 
 float targetDbAt (const Profile& p, float hz);
 } // namespace zetta

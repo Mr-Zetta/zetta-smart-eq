@@ -60,6 +60,13 @@ int main (int argc, char** argv)
         }
     };
 
+    if (argc > 3 && juce::String (argv[3]).endsWithIgnoreCase (".wav"))
+    {
+        juce::String err;
+        if (! proc.loadReference (juce::File (juce::String (argv[3])), err)) { std::cout << err << "\n"; return 1; }
+        std::cout << proc.getExplanation() << "\n";
+        if (auto* p = proc.apvts.getParameter ("type")) p->setValueNotifyingHost (p->convertTo0to1 ((float) zetta::getReferenceProfileIndex()));
+    }
     proc.toggleLearning();
     int guard = 0;
     while (proc.isLearning() && guard++ < 2000) render (3);

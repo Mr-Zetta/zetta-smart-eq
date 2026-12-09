@@ -30,10 +30,10 @@ int main()
 
     Case cases[] = {
         { find ("Kick"), 350, +8, 0.5f },        // boxy kick -> expect cut ~350 Hz
-        { find ("Lead Vocal"), 3000, -6, 0.7f }, // dull vocal -> expect boost ~3 kHz (capped)
-        { find ("Lead Vocal"), 7000, +9, 0.3f }, // sibilant vocal -> expect cut ~7 kHz
-        { find ("Pad"), 250, +7, 1.0f },         // muddy pad -> wide cut ~250 Hz
-        { find ("Mix Bus"), 1000, 0, 1.0f },     // perfect -> expect nothing
+        { find ("Lead Vocal Low"), 3000, -6, 0.7f }, // dull vocal -> expect boost ~3 kHz (capped)
+        { find ("Lead Vocal Low"), 7000, +9, 0.3f }, // sibilant vocal -> expect cut ~7 kHz
+        { find ("Synth Pad"), 250, +7, 1.0f },         // muddy pad -> wide cut ~250 Hz
+        { find ("Universal"), 1000, 0, 1.0f },     // perfect -> expect nothing
     };
 
     for (auto& c : cases)

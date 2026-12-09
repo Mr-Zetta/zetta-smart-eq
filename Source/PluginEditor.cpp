@@ -335,17 +335,24 @@ ZettaSmartEQAudioProcessorEditor::ZettaSmartEQAudioProcessorEditor (ZettaSmartEQ
     lnf.setColour (juce::Label::textColourId, dim);
     setLookAndFeel (&lnf);
 
-    // Source type menu: instruments and groups in two sections.
-    const auto& profiles = getProfiles();
-    typeBox.addSectionHeading ("INSTRUMENTS");
-    for (size_t i = 0; i < profiles.size(); ++i)
-    {
-        if (profiles[i].isGroup && (i == 0 || ! profiles[i - 1].isGroup))
-            typeBox.addSectionHeading ("GROUPS / BUSES");
-        typeBox.addItem (profiles[i].name, (int) i + 1);
-    }
+    // Source type menu with sub-menus (Drums > Kick, Mixes > Electronic > EDM, ...).
+    buildTypeMenu();
     addAndMakeVisible (typeBox);
-    typeAttach = std::make_unique<ComboAttachment> (proc.apvts, "type", typeBox);
+    typeAttach = std::make_unique<juce::ParameterAttachment> (
+        *proc.apvts.getParameter ("type"),
+        [this] (float v) { typeBox.setSelectedId (juce::roundToInt (v) + 1, juce::dontSendNotification); });
+    typeAttach->sendInitialUpdate();
+    typeBox.onChange = [this]
+    {
+        const int id = typeBox.getSelectedId();
+        if (id == kLoadReferenceId)
+        {
+            typeBox.setSelectedId ((int) proc.apvts.getRawParameterValue ("type")->load() + 1, juce::dontSendNotification);
+            chooseReference();
+            return;
+        }
+        if (id > 0) typeAttach->setValueAsCompleteGesture ((float) (id - 1));
+    };
 
     learnButton.setColour (juce::TextButton::buttonColourId, magenta);
     learnButton.setColour (juce::TextButton::textColourOffId, juce::Colours::white);
@@ -386,6 +393,63 @@ ZettaSmartEQAudioProcessorEditor::ZettaSmartEQAudioProcessorEditor (ZettaSmartEQ
     setResizeLimits (760, 500, 1600, 1000);
     setSize (940, 620);
     startTimerHz (60);
+}
+
+void ZettaSmartEQAudioProcessorEditor::buildTypeMenu()
+{
+    const auto& profiles = getProfiles();
+    auto* root = typeBox.getRootMenu();
+    std::vector<std::string> sections;
+    for (auto& p : profiles)
+        if (std::find (sections.begin(), sections.end(), p.section) == sections.end()) sections.push_back (p.section);
+
+    for (auto& sec : sections)
+    {
+        if (! sec.empty()) root->addSectionHeader (sec);
+        std::vector<std::string> done;
+        for (size_t i = 0; i < profiles.size(); ++i)
+        {
+            const auto& p = profiles[i];
+            if (p.section != sec) continue;
+            if (p.submenu.empty())
+            {
+                root->addItem ((int) i + 1, p.label);
+                continue;
+            }
+            if (std::find (done.begin(), done.end(), p.submenu) != done.end()) continue;
+            done.push_back (p.submenu);
+            juce::PopupMenu sub;
+            for (size_t k = 0; k < profiles.size(); ++k)
+                if (profiles[k].section == sec && profiles[k].submenu == p.submenu)
+                    sub.addItem ((int) k + 1, profiles[k].label);
+            root->addSubMenu (p.submenu, sub);
+        }
+        if (sec == "REFERENCE") root->addItem (kLoadReferenceId, "Load Reference...");
+    }
+}
+
+void ZettaSmartEQAudioProcessorEditor::chooseReference()
+{
+    fileChooser = std::make_unique<juce::FileChooser> ("Choose a reference track (finished song or solo instrument)",
+                                                       juce::File(), "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3");
+    fileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                              [this] (const juce::FileChooser& fc)
+    {
+        const auto file = fc.getResult();
+        if (! file.existsAsFile()) return;
+        juce::String error;
+        if (proc.loadReference (file, error))
+        {
+            if (auto* p = proc.apvts.getParameter ("type"))
+            {
+                p->beginChangeGesture();
+                p->setValueNotifyingHost (p->convertTo0to1 ((float) getReferenceProfileIndex()));
+                p->endChangeGesture();
+            }
+        }
+        else
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Zetta Smart EQ", error);
+    });
 }
 
 ZettaSmartEQAudioProcessorEditor::~ZettaSmartEQAudioProcessorEditor()
